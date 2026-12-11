@@ -271,9 +271,9 @@ async fn w_log_c_skip_path_emits_no_event_at_any_level() {
 
 /// 첫 `pre_entry` 발화에서 **`.objects` 컨테이너를 통째로 옮긴다**(재생성 없음).
 ///
-/// ⚠⚠ **이것이 `:244`의 유일한 결정적 무대다.** `Entry::metadata()`는 `de.metadata()`이고 std는 그것을
-/// **열린 디렉터리 fd 기준 `fstatat`**로 낸다(스냅샷의 `DirEntry`가 `DIR*`를 살려 둔다) ⇒ 컨테이너를
-/// **경로에서** 치워도 **`Ok`** 다. 반면 `Entry::remove()`는 **경로**(`de.path()`)로 `unlink`하므로
+/// ⚠⚠ **이것이 `:244`의 유일한 결정적 무대다.** `Entry::metadata()`는 스냅샷이 연 **디렉터리 fd 기준
+/// `fstatat`**이다(`reconcile/entry.rs`의 `stat_at` — 같은 스냅샷의 항목들이 그 fd를 살려 둔다) ⇒ 컨테이너를
+/// **경로에서** 치워도 **`Ok`** 다. 반면 `Entry::remove()`는 **경로**(스냅샷의 `path`)로 `unlink`하므로
 /// **ENOENT**다 ⇒ `metadata()` = `Present` ∧ `remove()` = `Gone` — 그 사이에 훅이 **하나도 없어도**
 /// 그 창이 열린다. (이 전제는 무대 ②-β가 **실행으로** 확인한다 — 전제가 깨지면 β가 **RED**다.)
 fn move_objects_away_on_first_entry(
@@ -409,7 +409,7 @@ async fn w_log_d_every_reachable_skip_arm_is_silent() {
             temp_remove_stage(Duration::ZERO).await;
         let stats = result.expect(
             "β: 소멸 계수 0 ⇒ 루프-후 가드는 **돌지 않는다** ⇒ `write_atomic`이 `.objects`를 \
-             되살리고 패스는 `Ok`다. 여기가 RED라면 `de.metadata()`가 **경로 기준**이라는 뜻이고, \
+             되살리고 패스는 `Ok`다. 여기가 RED라면 `Entry::metadata()`가 **경로 기준**이라는 뜻이고, \
              그러면 아래 α는 `:244`가 아니라 `:236`을 밟고 있는 것이다 — **조용한 초록을 막는 자물쇠다**",
         );
         assert_eq!(stats, ReconcileStats::default(), "β: 아무것도 세지 않는다");

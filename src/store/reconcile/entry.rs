@@ -1,14 +1,29 @@
-//! 스냅샷 항목 — 루프가 `.objects`를 만지는 **유일한 통로**. `read_dir`도 여기 있다
-//! ⇒ `tokio::fs::DirEntry`가 `reconcile.rs`에 **한 번도 등장하지 않는다**(P-3).
+//! 스냅샷 항목 — 루프가 `.objects`를 만지는 **유일한 통로**. 디렉터리 순회도 여기 있다
+//! ⇒ 디렉터리 핸들이 `reconcile.rs`에 **한 번도 등장하지 않는다**(P-3).
+//!
+//! ⚠⚠ **항목 metadata는 스냅샷이 연 디렉터리 fd 기준이다**(`fstatat(dirfd, name, AT_SYMLINK_NOFOLLOW)`).
+//! std의 `DirEntry::metadata()`는 대상마다 다르다(Rust 1.93: glibc Linux = 디렉터리 fd 기준 ·
+//! musl = `lstat(<경로>)`) — 운영 이미지는 musl이므로 std에 맡기면 경로를 다시 푼다. 그래서 순회와
+//! stat을 **한 번 연 같은 fd**로 직접 한다(두 번 열지 않는다 ⇒ 순회한 디렉터리와 stat하는 디렉터리
+//! 사이에 창이 없다). 이 전제는 `store::pins::tests::log_witness::w_log_d_every_reachable_skip_arm_is_silent`의
+//! 무대 ②-β가 실행으로 확인한다.
 
 use super::absence::{
     entry_is_absent, rename_durable_source_checked, rename_source_checked, Absent, Renamed,
     Vanished,
 };
 use crate::layout::{classify_objects_entry, ObjectsEntry};
-use std::fs::{FileType, Metadata};
+use nix::dir::{Dir, Type};
+use nix::fcntl::{AtFlags, OFlag};
+use nix::sys::stat::{fstatat, FileStat, SFlag};
+use std::ffi::{CString, OsStr};
 use std::io::ErrorKind;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// `Gone`은 `T`를 들지 않는다 ⇒ **`T`를 주조할 필요가 없다** ⇒ 호출부가 오늘의 `ft.is_dir()` ·
 /// `m.modified().unwrap_or(now)`를 **축자 그대로** 쓴다.
@@ -30,10 +45,55 @@ impl From<Renamed> for Seen<()> {
     }
 }
 
+/// 항목의 종류. readdir의 `d_type` 또는 `fstatat`의 `st_mode`에서 온다(lstat 의미론 — 심링크는 디렉터리가 아니다).
+pub(super) struct EntryType {
+    dir: bool,
+}
+
+impl EntryType {
+    pub(super) fn is_dir(&self) -> bool {
+        self.dir
+    }
+}
+
+/// 디렉터리 fd 기준 `fstatat` 결과. 호출부가 쓰는 `modified()`만 낸다.
+pub(super) struct EntryStat(FileStat);
+
+impl EntryStat {
+    /// `st_mtime`/`st_mtime_nsec` → `SystemTime`. 표현할 수 없는 값은 `InvalidData`다(호출부가
+    /// `unwrap_or(now)`로 받는다).
+    pub(super) fn modified(&self) -> std::io::Result<SystemTime> {
+        let invalid = || std::io::Error::new(ErrorKind::InvalidData, "invalid mtime");
+        let secs = self.0.st_mtime;
+        let nsec = u32::try_from(self.0.st_mtime_nsec)
+            .ok()
+            .filter(|n| *n < 1_000_000_000)
+            .ok_or_else(invalid)?;
+        let base = if secs >= 0 {
+            UNIX_EPOCH.checked_add(Duration::from_secs(secs.unsigned_abs()))
+        } else {
+            UNIX_EPOCH.checked_sub(Duration::from_secs(secs.unsigned_abs()))
+        };
+        base.and_then(|t| t.checked_add(Duration::from_nanos(u64::from(nsec))))
+            .ok_or_else(invalid)
+    }
+
+    fn entry_type(&self) -> EntryType {
+        let fmt = SFlag::from_bits_truncate(self.0.st_mode) & SFlag::S_IFMT;
+        EntryType {
+            dir: fmt == SFlag::S_IFDIR,
+        }
+    }
+}
+
 pub(super) struct Entry<'v> {
-    /// ★ 오늘의 핸들 **그대로**. `path()`/`file_type()`/`metadata()`의 주인.
-    de: tokio::fs::DirEntry,
-    /// `de.path()` (스냅샷 시점 1회 · syscall 0). **접근자 없음**.
+    /// 스냅샷이 순회한 그 디렉터리의 fd. 같은 스냅샷의 항목 전부가 공유한다.
+    dirfd: Arc<OwnedFd>,
+    /// readdir가 준 원시 이름. `fstatat`의 상대 경로다.
+    raw: CString,
+    /// readdir의 `d_type`. `DT_UNKNOWN`이면 `None` ⇒ `file_type()`이 `fstatat`으로 내려간다.
+    d_type: Option<Type>,
+    /// `dir.join(<원시 이름>)` (스냅샷 시점 1회 · syscall 0). **접근자 없음**.
     path: PathBuf,
     /// lossy. 분류·로깅·원장 키·**목적지 이름** 전용(= 오늘의 용도).
     name: String,
@@ -41,20 +101,49 @@ pub(super) struct Entry<'v> {
     /// ⚠ **빌린다 — 소유/클론하지 않는다**(클론이 곧 대체 집계다).
     vanished: &'v Vanished,
 }
-// ⚠⚠ **`dir: PathBuf` 필드는 없다** — 경로는 **오직 `de.path()`에서만** 나온다(M46 표현 불가).
+// ⚠⚠ **`dir: PathBuf` 필드는 없다** — 경로는 **스냅샷이 만든 `path`에서만** 나온다(M46 표현 불가).
+
+/// (디렉터리 fd, readdir 순서의 (원시 이름, `d_type`)).
+type RawSnapshot = (Arc<OwnedFd>, Vec<(CString, Option<Type>)>);
+
+/// 디렉터리를 **한 번** 열고(`opendir`와 같은 `O_RDONLY|O_DIRECTORY|O_CLOEXEC` · 심링크 추종 —
+/// `.objects`가 심링크→dir인 배포가 있다), 그 fd의 복제본으로 readdir를 끝까지 돈다. 복제본은 같은
+/// 열린 파일 설명을 가리키므로 반환하는 fd와 순회한 디렉터리는 **같은 디렉터리**다. `.`·`..`는 뺀다(std와 같다).
+fn snapshot_blocking(dir: &Path) -> std::io::Result<RawSnapshot> {
+    let fd: OwnedFd = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(OFlag::O_DIRECTORY.bits())
+        .open(dir)?
+        .into();
+    let mut rd = Dir::from(fd.try_clone()?)?;
+    let mut items = Vec::new();
+    for de in rd.iter() {
+        let de = de?;
+        let name = de.file_name();
+        if matches!(name.to_bytes(), b"." | b"..") {
+            continue;
+        }
+        items.push((name.to_owned(), de.file_type()));
+    }
+    Ok((Arc::new(fd), items))
+}
 
 impl<'v> Entry<'v> {
-    /// **오늘과 글자 그대로 동일한 `read_dir`/`next_entry`.**
+    /// readdir 1회(blocking 스레드). 항목당 syscall 0 — 이름 분류와 `d_type` 보관뿐이다.
     pub(super) async fn snapshot(dir: &Path, vanished: &'v Vanished) -> std::io::Result<Vec<Self>> {
-        let mut out = Vec::new();
-        let mut rd = tokio::fs::read_dir(dir).await?;
-        while let Some(de) = rd.next_entry().await? {
-            let path = de.path();
-            let name = de.file_name();
-            let name = name.to_string_lossy().to_string();
+        let owned = dir.to_owned();
+        let (dirfd, items) = tokio::task::spawn_blocking(move || snapshot_blocking(&owned))
+            .await
+            .expect("join")?;
+        let mut out = Vec::with_capacity(items.len());
+        for (raw, d_type) in items {
+            let path = dir.join(OsStr::from_bytes(raw.as_bytes()));
+            let name = String::from_utf8_lossy(raw.as_bytes()).into_owned();
             let class = classify_objects_entry(&name); // 이름-전용 ⇒ syscall 0 ⇒ O1 보존
             out.push(Entry {
-                de,
+                dirfd: Arc::clone(&dirfd),
+                raw,
+                d_type,
                 path,
                 name,
                 class,
@@ -74,17 +163,41 @@ impl<'v> Entry<'v> {
 
     // ── FS 접촉은 전부 `self.seen(...)`을 지난다. 위임 대상은 **오늘의 호출 그 자체**다. ──
 
-    /// tokio는 readdir 청크를 채우는 시점에 `d_type`을 캐시한다 ⇒ 소멸한 항목에도 `Ok`가 난다
-    /// ⇒ **`Gone` 팔은 사실상 발화하지 않는다**(정책은 균일하게 유지한다).
-    pub(super) async fn file_type(&self) -> std::io::Result<Seen<FileType>> {
-        let r = self.de.file_type().await;
+    /// 스냅샷이 readdir의 `d_type`을 담아 둔다 ⇒ `d_type`을 주는 FS에서는 syscall 0이고 소멸한 항목에도
+    /// `Ok`가 난다 ⇒ **`Gone` 팔은 사실상 발화하지 않는다**(정책은 균일하게 유지한다).
+    /// `DT_UNKNOWN`이면 `metadata()`와 같은 디렉터리 fd 기준 `fstatat`으로 내려간다.
+    pub(super) async fn file_type(&self) -> std::io::Result<Seen<EntryType>> {
+        let r = match self.d_type {
+            Some(t) => Ok(EntryType {
+                dir: t == Type::Directory,
+            }),
+            None => self.stat_at().await.map(|s| s.entry_type()),
+        };
         self.seen(r).await
     }
 
-    /// lstat 의미론(댕글링 심링크 → `Ok`) — W4.
-    pub(super) async fn metadata(&self) -> std::io::Result<Seen<Metadata>> {
-        let r = self.de.metadata().await;
+    /// lstat 의미론(댕글링 심링크 → `Ok`) — W4. 경로가 아니라 **스냅샷의 디렉터리 fd** 기준이다
+    /// ⇒ 스냅샷 이후 `.objects`가 경로에서 치워져도 항목이 그 디렉터리에 남아 있으면 `Ok`다.
+    pub(super) async fn metadata(&self) -> std::io::Result<Seen<EntryStat>> {
+        let r = self.stat_at().await;
         self.seen(r).await
+    }
+
+    /// `fstatat(dirfd, name, AT_SYMLINK_NOFOLLOW)` 1회(blocking 스레드). 에러는 errno 그대로
+    /// `io::Error`가 된다(kind는 std의 stat과 같다).
+    async fn stat_at(&self) -> std::io::Result<EntryStat> {
+        let (dirfd, raw) = (Arc::clone(&self.dirfd), self.raw.clone());
+        tokio::task::spawn_blocking(move || {
+            fstatat(
+                Some(dirfd.as_raw_fd()),
+                raw.as_c_str(),
+                AtFlags::AT_SYMLINK_NOFOLLOW,
+            )
+            .map(EntryStat)
+            .map_err(std::io::Error::from)
+        })
+        .await
+        .expect("join")
     }
 
     /// `read`는 open이므로 **심링크를 추종한다** ⇒ 확인이 **load-bearing**한 유일한 지점(P-1).
@@ -247,8 +360,8 @@ mod tests {
 
     /// **W2 — 소멸한 항목에서 FS 메서드 다섯이 각각 `Gone`을 보고한다**(그리고 각각 계수를 올린다).
     ///
-    /// ⚠⚠ **`file_type()`은 이 목록에 없다** — tokio가 readdir 청크를 채우는 시점에 `d_type`을
-    /// **캐시**하므로 **소멸한 항목에도 `Ok`** 가 난다(실행 확정). 숨기지 않고 **`Present`를 정직하게
+    /// ⚠⚠ **`file_type()`은 이 목록에 없다** — 스냅샷이 readdir의 `d_type`을 **담아 두므로**
+    /// `d_type`을 주는 FS(ext4·tmpfs·overlayfs 등)에서는 **소멸한 항목에도 `Ok`** 가 난다(실행 확정). 숨기지 않고 **`Present`를 정직하게
     /// 특성화**한다 — `Gone` 팔은 이 코드에서 **도달 불가**다(그래서 M-FT가 Class B다).
     #[tokio::test]
     async fn every_fs_method_reports_gone_after_the_entry_vanishes() {

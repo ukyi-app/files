@@ -10,9 +10,9 @@
 //!
 //! * Temp 분기 `e.metadata()` — 나이 판정 **전에** stat한다 → 사라진 temp는 여기서 ENOENT
 //! * Blob 분기 `e.read()`
-//! * `e.file_type()` — tokio가 `readdir`의 `d_type`을 `DirEntry`에 캐시하므로 대부분의 FS에서는 stat을
-//!   걸지 않는다. `d_type`이 `DT_UNKNOWN`인 FS(일부 Linux FS·overlayfs 등)에서는 stat으로 내려가 같은
-//!   ENOENT를 낸다 ⇒ **이 증인은 캐시된 `d_type` 때문에 그 갈래를 잡지 못한다**.
+//! * `e.file_type()` — `Entry::snapshot`이 `readdir`의 `d_type`을 담아 두므로 대부분의 FS에서는 stat을
+//!   걸지 않는다. `d_type`이 `DT_UNKNOWN`인 FS(일부 Linux FS 등)에서는 디렉터리 fd 기준 `fstatat`으로
+//!   내려가 같은 ENOENT를 낸다 ⇒ **이 증인은 담아 둔 `d_type` 때문에 그 갈래를 잡지 못한다**.
 //!
 //! ## blast radius — `put_stream` 한정이 **아니다**
 //!

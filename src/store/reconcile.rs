@@ -235,7 +235,7 @@ async fn run_once_at(
     let grace_secs = gc_grace.as_secs();
     let corrupt_dir = layout.corrupt_dir();
 
-    // .objects 직속 항목 스냅샷(순회 중 변경 회피) — `read_dir`/`next_entry`는 `Entry::snapshot` 안이다.
+    // .objects 직속 항목 스냅샷(순회 중 변경 회피) — 디렉터리 순회는 `Entry::snapshot` 안이다.
     // 이름-전용 분류(I/O 없음)도 그 안에서 오늘과 같은 순서로 일어난다. Temp가 Blob보다 우선하고
     // 대문자 hex도 Blob이다(정규화 없음 — 내용 검증에서 격리되는 현행 B6 보존).
     for e in Entry::snapshot(&objects, &vanished).await? {
