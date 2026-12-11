@@ -216,8 +216,8 @@ seam.
 | F-6 | authz seam(후보 3) · 쓰기 경로 이중화(후보 4) · 응답 헤더 응집(후보 5) · OpenAPI C3(후보 6) | 후속 후보 풀 |
 | F-7 | 성능 후보군: dedup 전체 재독 · blocking statvfs · 카탈로그 N+1 · reconcile 전량 스캔 · KeyLocks 무한 성장 | gated-perf(metric 선언 시) |
 | F-8 | buckets.rs list_buckets의 `.objects` 스킵 — classify_root_entry는 미구축 결정(소비자 1), OBJECTS_DIR 상수로 충족 | 기록만 |
-| F-9 | 손상 커밋 포인터 은폐: `Store::head`가 파싱 불가 meta JSON을 `NotFound`로 매핑(objects.rs:116)하고, reconcile은 손상 **블롭**만 격리하고 손상 **포인터**는 격리하지 않아 해당 키가 영구 비가시·미복구(R-2 중 발견, 현행 스위트가 핀하는 기존 행동이라 보존) | gated-bugfix |
-| F-10 | `list_buckets`가 루트 `read_dir` 에러를 `Ok(vec![])`로 삼킴(buckets.rs:25) — 권한 오류·데이터 디렉터리 부재가 "버킷 0개"로 보고됨(R-2 중 발견, 기존 행동 보존) | gated-bugfix |
+| F-9 | 손상 커밋 포인터 은폐: `Store::head`가 파싱 불가 meta JSON을 `NotFound`로 매핑(objects.rs:116)하고, reconcile은 손상 **블롭**만 격리하고 손상 **포인터**는 격리하지 않아 해당 키가 영구 비가시·미복구(R-2 중 발견, 현행 스위트가 핀하는 기존 행동이라 보존) · **처리(`head`의 은폐만):** 읽기 실패·파싱 실패는 `Internal`(500 + 로그), 없음만 `NotFound`. 손상 포인터의 격리는 그대로 남는다 | gated-bugfix |
+| F-10 | `list_buckets`가 루트 `read_dir` 에러를 `Ok(vec![])`로 삼킴(buckets.rs:25) — 권한 오류·데이터 디렉터리 부재가 "버킷 0개"로 보고됨(R-2 중 발견, 기존 행동 보존) · **처리:** 루트·`.bucket.json` 읽기 실패는 `Internal`, `.bucket.json`이 없는 디렉터리만 건너뛴다 | gated-bugfix |
 | F-11 | 비-UTF-8 파일명이 키를 조용히 손상: key 복원이 `to_string_lossy()`(layout.rs) 경유라 U+FFFD를 품은 키가 나오고, 그 키로 GET하면 404 — 목록과 실물이 어긋남(R-3 중 발견, R-1이 워커로 이관하며 승계한 기존 행동) | gated-bugfix |
 | F-12 | 손상 meta의 무-신호 소멸: 읽기·파싱 실패가 로그·카운터 없이 `continue`라 bit-rot된 `*.meta.json`이 list에서 그냥 사라짐(B5 조용한 skip 규칙 자체는 의도이나 관측 훅이 전무) | 관측성 후속 |
 | F-13 | 하위 디렉터리 1개의 `EACCES`가 목록 전체를 `Internal`(500)로 실패시킴 — 부분 목록으로 degrade하지 않음. 워커를 공유하는 reconcile(R-4)도 같은 all-or-nothing 승계 | gated-bugfix(설계 판단 필요) |
