@@ -143,8 +143,8 @@ async fn stage(
 /// ⓐ 동반 blob 1개 + **grace 이내** temp 1개를 심는다(오늘의 코드는 temp를 **보존**한다)
 /// ⓑ 패스 spawn → ⓒ **그 temp 이름의 `pre_entry` 도착 await**(스냅샷 확정 · 첫 FS 접촉 **이전**)
 /// ⓓ park 중에 **그 temp를 삭제**(= 동시 rename이 한 일) → ⓔ 해제
-/// ⓕ 루프의 `e.metadata()`가 **ENOENT** → `?` → **패스 전체가 Err**. 올바른 행동은 **skip 후 완주**다
-///   → 버그가 살아 있는 동안 **RED**. 그게 목적이다(red-capture).
+/// ⓕ 루프의 `e.metadata()`가 **ENOENT**를 낸다. 올바른 행동은 **그 temp만 skip하고 완주**하는 것이다
+///   — `?`로 올려 패스 전체가 `Err`가 되면 **RED**다.
 #[tokio::test]
 async fn reconcile_pass_survives_a_temp_that_vanishes_after_the_snapshot() {
     let (tx, mut rx) = unbounded_channel::<String>();

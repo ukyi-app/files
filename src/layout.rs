@@ -1,5 +1,6 @@
 //! 디스크 레이아웃의 단일 소유자: 경로 저작(making)과 이름 읽기(reading).
-//! 검증·경로 규칙은 구 src/path.rs에서 축자 이주.
+//! 버킷·키 검증(`valid_bucket`·`valid_key`)도 여기 있다 — 이름을 검증하는 곳과 경로를 짓는 곳이 같아야
+//! 검증을 거치지 않은 경로가 생기지 않는다.
 
 use crate::error::AppError;
 use std::path::{Path, PathBuf};
@@ -10,6 +11,8 @@ const META_SUFFIX: &str = ".meta.json";
 const BUCKET_META_NAME: &str = ".bucket.json";
 /// 스트리밍 업로드 temp blob 접두사 — 온디스크 리터럴의 단일 정의.
 const TMP_PREFIX: &str = ".tmp-";
+/// readyz 쓰기 프로브 파일명(데이터 루트 직속) — 온디스크 리터럴의 단일 정의.
+const READYZ_PROBE_NAME: &str = ".readyz-probe";
 /// 2단계 GC tombstone 파일명 — 온디스크 리터럴의 단일 정의.
 const GC_PENDING_NAME: &str = ".gc-pending.json";
 /// bit-rot 격리 디렉터리명 — 온디스크 리터럴의 단일 정의.
@@ -103,6 +106,11 @@ impl Layout {
 
     pub fn objects_dir(&self) -> PathBuf {
         self.root.join(OBJECTS_DIR)
+    }
+
+    /// readyz가 쓰기 가능 여부를 확인하려고 쓰고 지우는 파일(`root/.readyz-probe`).
+    pub fn readyz_probe_path(&self) -> PathBuf {
+        self.root.join(READYZ_PROBE_NAME)
     }
 
     /// 스트리밍 업로드용 temp blob 경로(`root/.objects/.tmp-<unique>`).
@@ -462,6 +470,7 @@ mod tests {
         assert_eq!(l.objects_dir(), Path::new("/data/.objects"));
         assert_eq!(l.blob_path("abc"), Path::new("/data/.objects/abc"));
         assert_eq!(l.temp_blob_path("u1"), Path::new("/data/.objects/.tmp-u1"));
+        assert_eq!(l.readyz_probe_path(), Path::new("/data/.readyz-probe"));
         assert_eq!(
             l.gc_pending_path(),
             Path::new("/data/.objects/.gc-pending.json")

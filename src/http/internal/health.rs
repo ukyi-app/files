@@ -15,7 +15,7 @@ pub(crate) async fn healthz() -> StatusCode {
 )]
 pub(crate) async fn readyz(State(st): State<AppState>) -> StatusCode {
     let dir = &st.cfg.data_dir;
-    let probe = dir.join(".readyz-probe");
+    let probe = st.store.layout().readyz_probe_path();
     let writable = tokio::fs::write(&probe, b"ok").await.is_ok();
     let _ = tokio::fs::remove_file(&probe).await;
     let free_ok = free_bytes(dir)
