@@ -1,33 +1,24 @@
 //! **F-14 회귀 증인 — `reconcile-vanished-entry-aborts-pass`.**
 //!
-//! `run_once_at`은 `.objects` 직속 항목을 `Vec<DirEntry>`로 **스냅샷**한 뒤 항목별로 **다시 stat/read**
-//! 한다. 그 사이 동시 쓰기가 `.tmp-<uniq>`를 rename해 **항목이 사라지면**, 사라진 경로에 대한 stat/read가
-//! 내는 `NotFound`를 *"이 항목은 이제 없다 = 건너뛴다"*로 해석하지 않고 **`?`로 전파**해 **패스 전체를
-//! `Err`로 중단**시킨다. 이 모듈의 증인은 **올바른 행동을 단언한다**(= 사라진 항목은 skip · 패스는 완주)
-//! → 버그가 살아 있는 동안 **RED**다. 그게 목적이다(red-capture).
+//! `run_once_at`은 `.objects` 직속 항목을 스냅샷한 뒤 항목별로 **다시 stat/read**한다. 그 사이 동시
+//! 쓰기가 `.tmp-<uniq>`를 rename해 **항목이 사라지면**, 사라진 경로가 내는 `NotFound`는 *"이 항목은 이제
+//! 없다 = 건너뛴다"*로 처리해야 한다 — `?`로 전파하면 **패스 전체가 `Err`로 중단**된다. 이 모듈의 증인은
+//! 그 올바른 행동(사라진 항목은 skip · 패스는 완주)을 단언하고, 중단되면 **RED**다.
+//! 소멸을 받는 통로는 `reconcile/entry.rs`의 `Entry`/`Seen`이다.
 //!
-//! ## 범인 (진단으로 확정한 `?` 목록 — 픽스가 **셋 다** 덮어야 한다)
+//! ## 소멸을 만날 수 있는 지점 (`run_once_at` 엔트리 루프 — 셋 다 `Seen::Gone`으로 받는다)
 //!
-//! * `reconcile.rs:199` — Temp 분기 `let mtime = e.metadata().await?…`
-//!   (나이 판정 **전에** stat한다 → 사라진 temp는 여기서 ENOENT)
-//! * `reconcile.rs:208` — Blob 분기 `let content = tokio::fs::read(&p).await?;`
-//! * `reconcile.rs:192` — `let ft = e.file_type().await?;` — **잠복 범인**. APFS는 `readdir`의 `d_type`을
-//!   `DirEntry`에 캐시하므로 stat을 걸지 않는다 → **로컬에서는 무죄**다. 그러나 `d_type`이 `DT_UNKNOWN`인
-//!   FS(일부 Linux FS·overlayfs 등)에서는 이것이 **stat으로 내려가** 같은 ENOENT 중단을 낸다.
-//!   ⇒ **이 증인이 여기서는 그것을 잡지 못한다**. 픽스는 세 곳을 **함께** 고쳐야 한다.
+//! * Temp 분기 `e.metadata()` — 나이 판정 **전에** stat한다 → 사라진 temp는 여기서 ENOENT
+//! * Blob 분기 `e.read()`
+//! * `e.file_type()` — `Entry::snapshot`이 `readdir`의 `d_type`을 담아 두므로 대부분의 FS에서는 stat을
+//!   걸지 않는다. `d_type`이 `DT_UNKNOWN`인 FS(일부 Linux FS 등)에서는 디렉터리 fd 기준 `fstatat`으로
+//!   내려가 같은 ENOENT를 낸다 ⇒ **이 증인은 담아 둔 `d_type` 때문에 그 갈래를 잡지 못한다**.
 //!
 //! ## blast radius — `put_stream` 한정이 **아니다**
 //!
-//! `atomic::write_atomic`(`atomic.rs:53,59`)이 **모든** blob 기록에 `.objects/.tmp-<uniq>` 생성 + rename을
-//! 쓴다 ⇒ **버퍼드 `put`도 같은 레이스를 만든다**. "스트리밍 업로드 중에만 나는 버그"가 아니라 **쓰기
-//! 트래픽이 있는 한 상시**다. (진단 단계에서 버퍼드 `put` 40개 + reconcile 루프만으로 재현했다.)
-//!
-//! ## 왜 지금까지 조용했는가
-//!
-//! `tests/adversarial.rs:91`(`concurrent_nested_puts_with_reconcile_loop_preserve_all`)이 이 시나리오를
-//! **매 실행 밟고 있으면서** `let _ = reconcile::run_once(..).await;`로 **결과를 버린다** → 패스가 `Err`로
-//! 중단돼도 테스트는 초록이다. **그 `let _ =`를 고치는 것은 픽스 증분의 몫이다** — red.sha(이 커밋)에서
-//! 고치면 characterization이 빨개져 게이트의 락(= "회귀 증인만 RED")이 성립하지 않는다.
+//! `atomic::write_atomic`이 **모든** blob 기록에 `.objects/.tmp-<uniq>` 생성 + rename을 쓴다 ⇒ **버퍼드
+//! `put`도 같은 레이스를 만든다**. 쓰기 트래픽이 있는 한 상시 나는 경합이다(버퍼드 `put` 40개 + reconcile
+//! 루프로 재현된다 — `tests/repro_concurrent_puts_reconcile.rs`).
 //!
 //! ## 결정성 (이 증인의 전부다 — 읽어라)
 //!
@@ -145,7 +136,7 @@ async fn stage(
 /// ⓐ gravable orphan 3개 + temp 2개를 심고 만료 tombstone을 주입한다
 /// ⓑ 패스 spawn → ⓒ **첫 `pre_grave` 도착 await**(스냅샷 확정 · 루프 진입 확정) → **아직 대기 중임을 관측**
 /// ⓓ park 중에 **파킹된 sha가 아닌** 항목들을 지운다(= 동시 rename이 한 일)
-/// ⓔ 해제 → ⓕ 패스는 **완주해야 한다**. 현재는 `Err(NotFound)`로 **중단**된다 → 여기서 RED.
+/// ⓔ 해제 → ⓕ 패스는 **완주해야 한다**. `Err`로 중단되면 여기서 RED다.
 #[tokio::test]
 async fn reconcile_pass_survives_an_entry_that_vanishes_after_the_snapshot() {
     let (tx, mut rx) = unbounded_channel::<String>();
@@ -195,8 +186,8 @@ async fn reconcile_pass_survives_an_entry_that_vanishes_after_the_snapshot() {
             "PASS ABORTED — 스냅샷 이후 사라진 항목(victims={victims:?})을 만난 reconcile 패스가 \
              그 항목을 **건너뛰지 않고** 패스 **전체**를 Err로 중단시켰다. \
              동시 쓰기(`atomic::write_atomic`의 `.tmp-<uniq>` → rename)가 있는 한 이것은 상시 발생한다. \
-             err={e:?} kind={:?} (NotFound = ENOENT: 범인 `?`는 reconcile.rs:199(Temp `metadata`) / \
-             :208(Blob `read`) — :192(`file_type`)는 DT_UNKNOWN FS에서의 잠복 범인)",
+             err={e:?} kind={:?} (NotFound = ENOENT: 소멸을 `?`로 올린 지점 후보는 `run_once_at` 엔트리 \
+             루프의 Temp `metadata` · Blob `read` · `file_type`(DT_UNKNOWN FS))",
             e.kind()
         )
     });

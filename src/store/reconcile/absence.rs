@@ -254,7 +254,9 @@ mod tests {
     /// **W5e′** — 확인 syscall 자체가 **EACCES**면 → **`None`**(= 부재가 **아니다**) ⇒ 원본 에러 전파.
     /// **M-B7 킬**: *"`NotFound` 이외도 skip"* 뮤턴트는 EACCES를 부재로 읽어 항목을 조용히 건너뛴다.
     ///
-    /// ⚠ **root면 권한 검사가 우회된다** ⇒ 전제가 사라진다 ⇒ **사유를 출력하고 skip**(조용한 GREEN 금지).
+    /// ⚠ **root면 권한 검사가 우회된다** ⇒ 전제를 만들 수 없다 ⇒ **실패한다**. 건너뛰고 `return`하면
+    /// cargo가 passed로 세고 `scripts/f14-witness-gate.sh`도 PASS를 낸다(조용한 GREEN). 비root로 돌린다
+    /// (Dockerfile `test` 단계가 그렇게 돈다).
     #[cfg(unix)]
     #[tokio::test]
     async fn absence_probe_eacces_is_not_absence() {
@@ -271,11 +273,11 @@ mod tests {
         let probe = std::fs::symlink_metadata(&child).err().map(|e| e.kind());
         if probe != Some(ErrorKind::PermissionDenied) {
             std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
-            eprintln!(
-                "SKIP absence_probe_eacces_is_not_absence: 0o600 디렉터리에서 EACCES를 만들 수 없다 \
-                 (root로 도는 중인가?) — probe={probe:?}. **조용한 GREEN이 아니라 명시적 skip이다.**"
+            panic!(
+                "absence_probe_eacces_is_not_absence: 0o600 디렉터리에서 EACCES를 만들 수 없다 \
+                 (root로 도는 중인가?) — probe={probe:?}. 이 증인은 비root에서만 성립한다 — \
+                 건너뛰어 통과로 세지 않는다."
             );
-            return;
         }
 
         let tally = Vanished::new();

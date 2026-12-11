@@ -116,8 +116,8 @@ impl Store {
     pub async fn head(&self, bucket: &str, key: &str) -> Result<ObjectMeta, AppError> {
         let raw = tokio::fs::read(self.meta_for(bucket, key)?)
             .await
-            .map_err(|_| AppError::NotFound)?;
-        let meta: ObjectMeta = serde_json::from_slice(&raw).map_err(|_| AppError::NotFound)?;
+            .map_err(AppError::from_read)?;
+        let meta: ObjectMeta = serde_json::from_slice(&raw).map_err(AppError::corrupt)?;
         if !tokio::fs::try_exists(self.blob_path(&meta.sha256))
             .await
             .map_err(AppError::Internal)?
@@ -149,7 +149,7 @@ impl Store {
         let meta = self.head(bucket, key).await?;
         let f = tokio::fs::File::open(self.blob_path(&meta.sha256))
             .await
-            .map_err(|_| AppError::NotFound)?;
+            .map_err(AppError::from_read)?;
         Ok((meta, f))
     }
 

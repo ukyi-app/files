@@ -358,7 +358,7 @@ mv <DATA_DIR>/.objects/.gc-grave-<sha> <DATA_DIR>/.objects/<sha>
 | **`FILES_GC_SETTLE_TIMEOUT` 독립 env 노브** | `src/config.rs` + `validate()` + `state.rs` 배선이 필요 → **scope 밖** | **F-29** |
 | **rename 앞의 사전 확인**(최적화) | `pins.rs`에 **새 술어 API를 추가해야만** 가능 — **그 추가가 곧 봉인 해제다** | **F-26** (기본 **제외**) |
 | **`.objects` 온디스크 패스 락파일** | 다중 replica 위험 완화 — 이 픽스의 범위가 아니다 | **F-27** (`files#gc-pass-lockfile`) |
-| **SIGTERM graceful shutdown** | `shutdown_signal()`이 `ctrl_c()`만 본다 — **별개 버그** | **F-28** (`files#sigterm-graceful-shutdown`) |
+| **SIGTERM graceful shutdown** | `shutdown_signal()`이 `ctrl_c()`만 본다 — **별개 버그** | **F-28** (`files#sigterm-graceful-shutdown`) · **처리:** SIGTERM·SIGINT를 기동 직후 등록(`main.rs` `install_shutdown`), 증인 `tests/shutdown_signal.rs` |
 
 **남은 위험(문서에 남긴다)**:
 1. **격리 분기 유실 경로 미해결 (F-25)** — **릴리스 게이트에 명시 제출.**

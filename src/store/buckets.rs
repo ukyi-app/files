@@ -16,16 +16,17 @@ impl Store {
 
     pub async fn get_bucket(&self, bucket: &str) -> Result<BucketMeta, AppError> {
         let path = self.layout.bucket_meta_path(bucket)?;
-        let raw = tokio::fs::read(&path).await.map_err(|_| AppError::NotFound)?;
-        serde_json::from_slice(&raw).map_err(|_| AppError::NotFound)
+        let raw = tokio::fs::read(&path).await.map_err(AppError::from_read)?;
+        serde_json::from_slice(&raw).map_err(AppError::corrupt)
     }
 
     /// `.bucket.json`을 보유한 최상위 디렉터리를 버킷으로 열거(정렬).
     pub async fn list_buckets(&self) -> Result<Vec<(String, BucketMeta)>, AppError> {
-        let mut rd = match tokio::fs::read_dir(self.layout.root()).await {
-            Ok(rd) => rd,
-            Err(_) => return Ok(vec![]),
-        };
+        // 데이터 루트는 기동 때 만들어진다(`http::build_state`) — 읽지 못하면(없어진 경우 포함) 빈 목록이
+        // 아니라 오류다. 빈 목록으로 접으면 마운트가 빠진 볼륨이 "버킷 0개"로 보인다.
+        let mut rd = tokio::fs::read_dir(self.layout.root())
+            .await
+            .map_err(AppError::Internal)?;
         let mut out: Vec<(String, BucketMeta)> = Vec::new();
         while let Some(e) = rd.next_entry().await.map_err(AppError::Internal)? {
             if !e.file_type().await.map_err(AppError::Internal)?.is_dir() {
@@ -36,8 +37,12 @@ impl Store {
             if name == OBJECTS_DIR {
                 continue;
             }
-            if let Ok(bm) = self.get_bucket(&name).await {
-                out.push((name, bm));
+            match self.get_bucket(&name).await {
+                Ok(bm) => out.push((name, bm)),
+                // `.bucket.json`이 없거나 버킷 이름이 아닌 디렉터리(예약명·규칙 밖 이름)는 버킷이 아니다.
+                Err(AppError::NotFound | AppError::BadRequest(_)) => {}
+                // 읽지 못한 버킷을 빼고 200을 내면 부분 목록이 완전한 목록처럼 보인다.
+                Err(e) => return Err(e),
             }
         }
         out.sort_by(|a, b| a.0.cmp(&b.0));

@@ -66,9 +66,31 @@ fn set_common_headers(resp: &mut Response, meta: &ObjectMeta, etag: &str) {
     let ct = HeaderValue::from_str(&meta.content_type)
         .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
     h.insert(header::CONTENT_TYPE, ct);
-    if let Ok(v) = HeaderValue::from_str(&meta.created_at) {
+    // 해석할 수 없는 `created_at`이면 헤더를 빼는 편이 낫다 — 틀린 날짜는 캐시 판단을 오도한다.
+    if let Some(v) = http_date(&meta.created_at).and_then(|s| HeaderValue::from_str(&s).ok()) {
         h.insert(header::LAST_MODIFIED, v);
     }
+}
+
+/// `created_at`(RFC 3339) → HTTP-date의 IMF-fixdate 형식(RFC 9110 §5.6.7, 예 `Thu, 01 Jan 2026 00:00:00 GMT`).
+/// HTTP 소비자는 `Last-Modified`를 이 형식으로만 읽는다. 해석하지 못하면 `None`.
+fn http_date(rfc3339: &str) -> Option<String> {
+    use time::format_description::well_known::Rfc3339;
+    let t = time::OffsetDateTime::parse(rfc3339, &Rfc3339)
+        .ok()?
+        .to_offset(time::UtcOffset::UTC);
+    // `Weekday`·`Month`의 Display는 영어 전체 이름이다 — 앞 세 글자가 IMF-fixdate의 약어다.
+    let (wd, mon) = (t.weekday().to_string(), t.month().to_string());
+    Some(format!(
+        "{}, {:02} {} {:04} {:02}:{:02}:{:02} GMT",
+        &wd[..3],
+        t.day(),
+        &mon[..3],
+        t.year(),
+        t.hour(),
+        t.minute(),
+        t.second()
+    ))
 }
 
 /// 강한 ETag(=`"<sha256>"`) + If-None-Match(304) + 단일 Range(206/416) + 전체(200).
@@ -233,6 +255,25 @@ mod tests {
         let resp = build_ranged(&h, &meta, f).await;
         assert_eq!(resp.status(), StatusCode::RANGE_NOT_SATISFIABLE);
         assert_eq!(hdr(&resp, header::CONTENT_RANGE), "bytes */11");
+    }
+
+    #[tokio::test]
+    async fn last_modified_is_an_imf_fixdate() {
+        let (mut meta, f, _d) = fixture(b"hello world").await;
+        let resp = build_ranged(&HeaderMap::new(), &meta, f).await;
+        assert_eq!(hdr(&resp, header::LAST_MODIFIED), "Thu, 01 Jan 2026 00:00:00 GMT");
+
+        // 오프셋이 붙은 시각은 GMT로 옮긴다
+        meta.created_at = "2026-03-02T09:05:07+09:00".into();
+        let (_, f, _d2) = fixture(b"hello world").await;
+        let resp = build_ranged(&HeaderMap::new(), &meta, f).await;
+        assert_eq!(hdr(&resp, header::LAST_MODIFIED), "Mon, 02 Mar 2026 00:05:07 GMT");
+
+        // 해석할 수 없으면 헤더를 내지 않는다
+        meta.created_at = "not a date".into();
+        let (_, f, _d3) = fixture(b"hello world").await;
+        let resp = build_ranged(&HeaderMap::new(), &meta, f).await;
+        assert!(resp.headers().get(header::LAST_MODIFIED).is_none());
     }
 
     #[tokio::test]

@@ -1,7 +1,7 @@
 # musl 정적 빌드 → distroless static(nonroot). Rust 타깃 triple은 TARGETARCH에서 파생한다.
 #
 # ⚠️ `--platform=$BUILDPLATFORM` — 빌드 스테이지를 **러너 네이티브 아키텍처**에 고정한다.
-#   upstream reusable-app-build.yaml이 멀티아치가 되면 amd64 leg는 QEMU를 타는데, Rust release
+#   공용 빌드(homelab app-build.yaml)가 다른 아키텍처 러너에서 돌거나 멀티아치가 되면 그 leg는 QEMU를 타는데, Rust release
 #   빌드는 이 레포에서 가장 무거운 작업이라 에뮬레이션 비용이 그대로 CI 시간이 된다.
 #   빌드 스테이지를 네이티브에 고정하고 타깃만 크로스컴파일하면 에뮬레이션을 아예 안 탄다.
 #   실측(arm64 호스트): 크로스 62s vs 에뮬레이션 145s. CI의 QEMU는 격차가 더 크다.
@@ -33,6 +33,23 @@ RUN set -eu; \
     if [ "$TARGETARCH" != "$BUILDARCH" ]; then export RUSTFLAGS="-C linker=rust-lld"; fi; \
     cargo build --release --target "$TRIPLE"; \
     cp "/app/target/$TRIPLE/release/files" /app/files
+
+# 시험 단계 — homelab app-build가 `--platform linux/amd64 --target test`로 부른다. 최종 이미지는 이 단계를
+# 거치지 않는다(기본 target은 맨 아래 단계다).
+# ⚠️ 시험은 비root(uid 65532)로 돈다. 권한 기반 증인(EACCES)은 root에서 전제를 만들 수 없어 실패한다.
+#   rust-toolchain.toml의 채널 설치는 RUSTUP_HOME이 root 소유라 USER를 바꾸기 **전에** 끝낸다.
+FROM --platform=$BUILDPLATFORM rust:1.93-alpine AS test
+RUN apk add --no-cache musl-dev
+WORKDIR /app
+COPY rust-toolchain.toml ./
+RUN rustc --version
+RUN adduser -D -u 65532 tester && chown tester /app
+USER tester
+ENV CARGO_HOME=/home/tester/.cargo
+COPY --chown=tester Cargo.toml Cargo.lock ./
+COPY --chown=tester src ./src
+COPY --chown=tester tests ./tests
+RUN cargo test --locked
 
 FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=build /app/files /files

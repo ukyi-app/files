@@ -60,15 +60,16 @@ async fn public_download(
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
     // public 버킷만 서빙(internal/없음/예약명 모두 404 — 존재 비노출)
+    // 디스크 오류(`Internal`)만은 404로 접지 않는다 — 500과 에러 로그로 운영자에게 보여야 한다.
     match st.store.get_bucket(&bucket).await {
         Ok(bm) if bm.visibility == Visibility::Public => {}
+        Err(e @ AppError::Internal(_)) => return Err(e),
         _ => return Err(AppError::NotFound),
     }
-    let (meta, file) = st
-        .store
-        .open(&bucket, &key)
-        .await
-        .map_err(|_| AppError::NotFound)?;
+    let (meta, file) = st.store.open(&bucket, &key).await.map_err(|e| match e {
+        AppError::Internal(_) => e,
+        _ => AppError::NotFound,
+    })?;
     let mut resp = build_ranged(&headers, &meta, file).await;
     let h = resp.headers_mut();
     h.insert(

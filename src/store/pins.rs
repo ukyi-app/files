@@ -35,8 +35,8 @@
 //!
 //! ## ⚠ B-2에서의 위치 — **배선 완료**
 //! GC 삭제 분기가 `hooks().pre_grave()` → `grave()` → `settle()`을 부른다(`reconcile.rs`).
-//! 핀과 `landed`는 이제 **읽힌다**. B-1이 달아 둔 dead-code 허용 속성 넷은 **배선과 함께 사라졌다** —
-//! 남은 하나(`PassGuard::recovered`)는 B-3(관측성 배선)이 제거한다.
+//! 핀·`landed`·`PassGuard::recovered`는 전부 **읽힌다**(`recovered`는 `reconcile.rs`의 관측성 로그가 읽는다)
+//! ⇒ 이 모듈의 배선에는 dead-code 허용 속성이 필요 없다.
 //! **비트로트 격리 분기는 핀·무덤을 거치지 않는다**(D-4 — F-25로 분리).
 
 use super::atomic;

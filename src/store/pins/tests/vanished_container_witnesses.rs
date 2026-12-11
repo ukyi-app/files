@@ -597,7 +597,9 @@ async fn grave_source_vanished_during_park_lets_the_pass_finish() {
 /// `SourceGone`으로 **위조**하면 `settle()`이 스킵되고 무덤이 조용히 남는다(그리고 패스는 `Ok`가 된다).
 /// 여기서는 **`Err(PermissionDenied)`가 무가공으로 나와야** 한다.
 ///
-/// ⚠ **root면 권한 검사가 우회된다** ⇒ 전제가 사라진다 ⇒ **사유를 출력하고 skip**(조용한 GREEN 금지).
+/// ⚠ **root면 권한 검사가 우회된다** ⇒ 전제를 만들 수 없다 ⇒ **실패한다**. 건너뛰고 `return`하면
+/// cargo가 passed로 세고 `scripts/f14-witness-gate.sh`도 PASS를 낸다(조용한 GREEN). 비root로 돌린다
+/// (Dockerfile `test` 단계가 그렇게 돈다).
 #[cfg(unix)]
 #[tokio::test]
 async fn grave_rename_ok_then_fsync_eacces_propagates_raw() {
@@ -611,12 +613,11 @@ async fn grave_rename_ok_then_fsync_eacces_propagates_raw() {
     let can_open = std::fs::File::open(&probe).is_ok();
     std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o700)).unwrap();
     if can_open {
-        eprintln!(
-            "SKIP grave_rename_ok_then_fsync_eacces_propagates_raw: 0o300 디렉터리를 열 수 있다 \
-             (root로 도는 중인가?) ⇒ fsync EACCES 전제가 사라진다. \
-             **조용한 GREEN이 아니라 명시적 skip이다.**"
+        panic!(
+            "grave_rename_ok_then_fsync_eacces_propagates_raw: 0o300 디렉터리를 열 수 있다 \
+             (root로 도는 중인가?) ⇒ fsync EACCES 전제를 만들 수 없다. 이 증인은 비root에서만 \
+             성립한다 — 건너뛰어 통과로 세지 않는다."
         );
-        return;
     }
 
     let d = tempfile::tempdir().unwrap();

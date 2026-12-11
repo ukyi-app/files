@@ -22,8 +22,9 @@
 //!
 //! ⚠ **정직한 상한**: `pass_lock`(`pins.rs`)이 한 Store의 모든 패스를 **직렬화**하므로 `read_dir`
 //! 빈도는 `1/패스길이`로 묶인다. 위 조율로 단발 재현율은 **~99%**까지 오르지만(원 83% → 실측
-//! 20/20 관측), 폭풍이 극단적으로 짧은 실행에선 드물게 빗나갈 수 있다 — 잔여 ~1%는 이 봉인 때문에
-//! 하네스만으로는 없앨 수 없다(지휘자가 필요시 reproCmd를 다회 실행 래퍼로 결정화한다).
+//! 20/20 관측), 기계가 더 느리거나 빠르면 한 번의 폭풍이 증인 바닥에 못 미칠 수 있다. 그래서 원 안무
+//! (40 puts)를 **통째로 다시** 돌려 증인을 누적한다 — 바닥을 채우면 멈추고, `MAX_RUNS`번 안에 못 채우면
+//! RED다. 한 번의 폭풍 안에서는 put 안무가 그대로이고, `PASS ABORTED`(Err)는 매 폭풍마다 단언한다.
 //!
 //! ## 이 파일이 지키는 계약(R-2)
 //!
@@ -113,15 +114,56 @@ const DECOY_BLOBS: usize = 100;
 const GC_GRACE: Duration = Duration::from_secs(3600);
 const SETTLE: Duration = Duration::from_secs(30);
 
-/// **반복 증인의 바닥** — put과 겹친 reconcile 패스 수(전 루프 합산). RL=4·DECOY=100에서 실측 floor는
-/// 5(≥250회 관측 최소값) · 전형 5~8 ⇒ **3으로** 잡아 여유를 둔다(비공허 + flake 0).
+/// **반복 증인의 바닥** — put과 겹친 reconcile 패스 수(전 루프·전 폭풍 합산). 한 기계에서 한 번의 폭풍이
+/// 낸 실측 floor는 5(≥250회 관측 최소값) · 전형 5~8 ⇒ **3으로** 잡는다. 못 미치면 폭풍을 더 돌린다.
 const MIN_OVERLAPPED_PASSES: usize = 3;
 /// **레이스 증인의 바닥** — reconcile 패스가 in-flight인 동안 관측된 소멸 중 **put이 만든 temp의
-/// 소멸 수의 하한**(= `vanished_during_pass − passes`). 실측 floor 46 · 전형 100~190 ⇒ **20으로** 잡는다.
+/// 소멸 수의 하한**(= `vanished_during_pass − passes`, 전 폭풍 합산). 한 번의 폭풍 실측 floor 46 ·
+/// 전형 100~190 ⇒ **20으로** 잡는다. 못 미치면 폭풍을 더 돌린다.
 const MIN_PUT_TEMP_VANISHES: usize = 20;
+/// 증인 바닥을 채우기까지 돌릴 폭풍(원 안무 1회 = 40 puts)의 상한. 한 기계에서 한 번이면 채우던 바닥을
+/// 여덟 번까지 기다린다 — 그래도 못 채우면 이 기계에서는 경합이 일어나지 않는 것이고, 그때는 RED다.
+const MAX_RUNS: usize = 8;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn original_repro_concurrent_puts_do_not_abort_the_reconcile_pass() {
+    let (mut overlapped, mut put_temp_vanishes) = (0usize, 0usize);
+    let mut runs = 0usize;
+    while runs < MAX_RUNS
+        && (overlapped < MIN_OVERLAPPED_PASSES || put_temp_vanishes < MIN_PUT_TEMP_VANISHES)
+    {
+        let (o, v) = storm_once(runs).await;
+        overlapped += o;
+        put_temp_vanishes += v;
+        runs += 1;
+    }
+
+    // ── 자기검증 ① 반복 증인 — 루프가 **정말로 돌았다** ────────────────────────────────────
+    // 이것이 없으면 `errs == 0`은 **아무것도 증명하지 않는다**(패스를 한 번도 안 돌렸어도 0이다).
+    assert!(
+        overlapped >= MIN_OVERLAPPED_PASSES,
+        "반복 증인이 공허하다 — 폭풍 {runs}번 동안 put이 in-flight인 동안 완주한 reconcile 패스가 \
+         {overlapped}회뿐이다(요구: ≥{MIN_OVERLAPPED_PASSES}). 루프가 돌지 않았다면 `pass_errs == 0`은 \
+         버그의 부재를 증명하지 않는다."
+    );
+
+    // ── 자기검증 ② 레이스 증인 — **소멸 레이스가 실제로 일어났다** ────────────────────────
+    // `.objects`의 `.tmp-`를 치우는 주체는 rename뿐이고(grace 1h ⇒ temp 회수 무발화), `.objects`에
+    // `.tmp-`를 만드는 주체는 **put(put당 1개)** 과 **reconcile의 gc-pending(완주 패스당 ≤1개)** 둘뿐이다.
+    // ⇒ `vanished_during_pass − passes`가 0보다 크면 **put이 만든 temp가 스냅샷 이후 사라졌고,
+    //    그때 reconcile 패스가 in-flight였다**는 것이 **산술적으로 강제된다**(§자기공격).
+    assert!(
+        put_temp_vanishes >= MIN_PUT_TEMP_VANISHES,
+        "레이스 증인이 공허하다 — 폭풍 {runs}번 동안 put이 만든 temp의 소멸(하한)이 \
+         {put_temp_vanishes}건뿐이다(요구: ≥{MIN_PUT_TEMP_VANISHES}). 소멸이 일어나지 않았다면 이 \
+         테스트는 **버그를 밟지도 않은 것**이고 `pass_errs == 0`은 공허하다. 폭풍별 원문은 \
+         `REPRO WITNESS` 줄(--nocapture)에 있다."
+    );
+}
+
+/// 원 안무 한 번(정확히 40 puts). 반환 = (put과 겹친 패스 수, put이 만든 temp의 소멸 하한).
+/// `PASS ABORTED`와 40개 키 생존은 **이 폭풍 안에서** 단언한다 — 누적하지 않는다.
+async fn storm_once(run: usize) -> (usize, usize) {
     let d = tempfile::tempdir().unwrap();
     let root = d.path().to_path_buf();
     let objects = root.join(".objects");
@@ -305,34 +347,11 @@ async fn original_repro_concurrent_puts_do_not_abort_the_reconcile_pass() {
 
     // 실행 원문(요약 금지) — `--nocapture`로 보인다.
     eprintln!(
-        "REPRO WITNESS puts={TOTAL_PUTS} reconcile_loops={RECONCILE_LOOPS} \
+        "REPRO WITNESS run={run} puts={TOTAL_PUTS} reconcile_loops={RECONCILE_LOOPS} \
          observer_loops={OBSERVER_LOOPS} passes={passes} overlapped_passes={overlapped} \
          scans={scans} temps_seen={temps_seen} vanished={vanished} \
          vanished_during_pass={vanished_during_pass} put_temp_vanishes={put_temp_vanishes} \
          pass_errs={errs} pass_errs_notfound={errs_notfound} first_err=[{first_err}]"
-    );
-
-    // ── 자기검증 ① 반복 증인 — 루프가 **정말로 돌았다** ────────────────────────────────────
-    // 이것이 없으면 `errs == 0`은 **아무것도 증명하지 않는다**(패스를 한 번도 안 돌렸어도 0이다).
-    assert!(
-        overlapped >= MIN_OVERLAPPED_PASSES,
-        "반복 증인이 공허하다 — put이 in-flight인 동안 완주한 reconcile 패스가 {overlapped}회뿐이다\
-         (요구: ≥{MIN_OVERLAPPED_PASSES}). 총 패스={passes}. 루프가 돌지 않았다면 `pass_errs == 0`은 \
-         버그의 부재를 증명하지 않는다."
-    );
-
-    // ── 자기검증 ② 레이스 증인 — **소멸 레이스가 실제로 일어났다** ────────────────────────
-    // `.objects`의 `.tmp-`를 치우는 주체는 rename뿐이고(grace 1h ⇒ temp 회수 무발화), `.objects`에
-    // `.tmp-`를 만드는 주체는 **put(put당 1개)** 과 **reconcile의 gc-pending(완주 패스당 ≤1개)** 둘뿐이다.
-    // ⇒ `vanished_during_pass − passes`가 0보다 크면 **put이 만든 temp가 스냅샷 이후 사라졌고,
-    //    그때 reconcile 패스가 in-flight였다**는 것이 **산술적으로 강제된다**(§자기공격).
-    assert!(
-        put_temp_vanishes >= MIN_PUT_TEMP_VANISHES,
-        "레이스 증인이 공허하다 — put이 만든 temp의 소멸(하한)이 {put_temp_vanishes}건뿐이다\
-         (요구: ≥{MIN_PUT_TEMP_VANISHES}). 패스 in-flight 중 소멸={vanished_during_pass} · \
-         전체 소멸={vanished} · 패스={passes}(= reconcile 자신의 gc-pending temp 상계) · \
-         관측된 `.tmp-`={temps_seen} · 스캔={scans}. 소멸이 일어나지 않았다면 이 테스트는 \
-         **버그를 밟지도 않은 것**이고 `pass_errs == 0`은 공허하다."
     );
 
     // ── 관측 행동(단일 플립) — 사라진 항목은 **그 항목만** 건너뛰고 패스는 완주해야 한다 ────
@@ -354,4 +373,5 @@ async fn original_repro_concurrent_puts_do_not_abort_the_reconcile_pass() {
         let (m, b) = s.get_bytes("b", k).await.unwrap();
         assert_eq!(hex_sha(&b), m.sha256, "메타-데이터 desync: {k}");
     }
+    (overlapped, put_temp_vanishes)
 }

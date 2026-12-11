@@ -25,9 +25,10 @@
 //!   폴링을 막는다**. 증인: **T-R2a**(`write_atomic_is_cancellable_before_rename`).
 //!
 //! ⚠ **드리프트 규율**: 한쪽 체인의 단계를 바꾸면 **반드시 다른 쪽도 같이 바꿔라.** 시퀀스가 갈라지면
-//! 두 경로의 내구성 보장이 갈라진다. 갈라질 수 **없는** 조각(`fsync_dir_blocking` ·
-//! `mkdir_p_durable_blocking`)은 **이미 공유한다** — 남은 중복은 **await 지점의 유무**뿐이고,
-//! 그 차이가 **바로 이 모듈의 요점**이다.
+//! 두 경로의 내구성 보장이 갈라진다. 두 체인이 함께 쓰는 조각은 `fsync_dir_blocking`과 `TempFile`
+//! (실패·취소 때 temp 정리)이다. `mkdir_p_durable`은 async 판본과 blocking 판본(`mkdir_p_durable_blocking`)
+//! **두 벌**이다 — 차이는 **await 지점의 유무**뿐이고, 그 차이가 **바로 이 모듈의 요점**이다. 두 판본이
+//! 같은 디렉터리 트리와 같은 오류 종류를 내는지는 `mkdir_p_durable_both_chains_agree`가 대조한다.
 
 use crate::layout;
 use std::io::Write;
@@ -50,15 +51,49 @@ pub async fn write_atomic(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let parent = target.parent().expect("target has parent");
     mkdir_p_durable(parent).await?; // (발견 P3-1) 조상 디렉터리도 내구적으로 생성
                                     // temp는 target의 형제(임의 부모 디렉터리) — 이름만 layout이 저작(root 비의존).
-    let tmp = parent.join(layout::temp_name(&unique_suffix()));
+    let tmp = TempFile::new(parent.join(layout::temp_name(&unique_suffix())));
     {
-        let mut f = tokio::fs::File::create(&tmp).await?;
+        let mut f = tokio::fs::File::create(tmp.path()).await?;
         f.write_all(bytes).await?;
         f.sync_all().await?; // 파일 내용 durable
     }
-    tokio::fs::rename(&tmp, target).await?;
+    tokio::fs::rename(tmp.path(), target).await?;
+    tmp.disarm();
     fsync_dir(parent).await?; // rename(디렉터리 엔트리) durable
     Ok(())
+}
+
+/// rename 전의 temp. **드롭되면 지운다** — 오류로 반환하거나 호출자가 퓨처를 버린 경우다.
+/// temp는 대상의 형제(버킷 디렉터리 포함)에 생기는데 reconcile은 `.objects`만 훑으므로, 여기서
+/// 치우지 않으면 버킷 디렉터리의 잔재는 영원히 남는다. rename이 `Ok`를 낸 뒤에만 `disarm`한다.
+///
+/// ⚠ 남는 창: 취소가 `File::create`의 blocking 작업이 **아직 큐에 있을 때** 오면, 드롭이 먼저 지우고
+/// (`NotFound` · 무시) 그 뒤 create가 실행돼 빈 temp가 남을 수 있다. 프로세스가 죽어도 남는다.
+struct TempFile {
+    path: Option<PathBuf>,
+}
+
+impl TempFile {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn path(&self) -> &Path {
+        self.path.as_deref().expect("disarm 뒤에는 쓰지 않는다")
+    }
+
+    fn disarm(mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        if let Some(p) = self.path.take() {
+            // 이미 다른 오류를 올리는 중이거나 버려진 퓨처다 — 지우기 실패는 더 올릴 곳이 없다.
+            let _ = std::fs::remove_file(p);
+        }
+    }
 }
 
 /// 디렉터리 fsync의 **유일한 정의**(드리프트 0). 이 모듈에서 디렉터리 엔트리를 내구화하는 곳은
@@ -93,7 +128,7 @@ pub(crate) async fn rename_durable(from: &Path, to: &Path, parent: &Path) -> std
 /// ⚠ **커밋 포인터 전용**(`PinGuard::commit_pointer`). 범용 쓰기는 `write_atomic`을 쓴다 —
 /// **이 타입을 경유하지 않는다**(R-2: 범용 헬퍼는 취소 가능해야 한다).
 pub(crate) struct Staged {
-    tmp: PathBuf,
+    tmp: TempFile,
     target: PathBuf,
 }
 
@@ -108,9 +143,9 @@ pub(crate) fn stage_blocking(target: &Path, bytes: &[u8]) -> std::io::Result<Sta
     let parent = target.parent().expect("target has parent");
     mkdir_p_durable_blocking(parent)?; // (발견 P3-1) 조상 디렉터리도 내구적으로 생성
                                        // temp는 target의 형제(임의 부모 디렉터리) — 이름만 layout이 저작(root 비의존).
-    let tmp = parent.join(layout::temp_name(&unique_suffix()));
+    let tmp = TempFile::new(parent.join(layout::temp_name(&unique_suffix())));
     {
-        let mut f = std::fs::File::create(&tmp)?;
+        let mut f = std::fs::File::create(tmp.path())?;
         f.write_all(bytes)?;
         f.sync_all()?; // 파일 내용 durable
     }
@@ -138,9 +173,11 @@ impl Staged {
     /// `fsync_dir`은 **내구성**이지 **가시성**이 아니다(POSIX rename이 `Ok`면 엔트리는 이미 VFS에 있다)
     /// → 흔적은 fsync **이전에** 심는 것이 맞다. fsync가 실패해도 포인터는 **존재한다**.
     pub(crate) fn commit_blocking(self, on_landed: impl FnOnce()) -> std::io::Result<()> {
-        std::fs::rename(&self.tmp, &self.target)?; // ← 실패하면 on_landed는 절대 안 불린다
+        let Staged { tmp, target } = self;
+        std::fs::rename(tmp.path(), &target)?; // ← 실패하면 on_landed는 절대 안 불린다(temp는 드롭이 지운다)
+        tmp.disarm();
         on_landed(); // ← 착지 확정. 흔적은 여기서만 생긴다.
-        fsync_dir_blocking(self.target.parent().expect("target has parent")) // rename(디렉터리 엔트리) durable
+        fsync_dir_blocking(target.parent().expect("target has parent")) // rename(디렉터리 엔트리) durable
     }
 }
 
@@ -258,6 +295,79 @@ mod tests {
         mkdir_p_durable(&nested).await.unwrap();
         assert!(tokio::fs::try_exists(&nested).await.unwrap());
         mkdir_p_durable(&nested).await.unwrap(); // idempotent
+    }
+
+    fn temp_names(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".tmp-"))
+            .collect()
+    }
+
+    /// 대상 자리에 비어 있지 않은 디렉터리를 두면 rename이 실패한다 — temp는 남지 않아야 한다.
+    fn dir_in_the_way(root: &Path) -> PathBuf {
+        let target = root.join("bucket").join(".bucket.json");
+        std::fs::create_dir_all(target.join("occupied")).unwrap();
+        target
+    }
+
+    #[tokio::test]
+    async fn write_atomic_failure_leaves_no_temp() {
+        let dir = tempdir().unwrap();
+        let target = dir_in_the_way(dir.path());
+        write_atomic(&target, b"meta")
+            .await
+            .expect_err("디렉터리 위로의 rename은 실패한다");
+        assert_eq!(temp_names(target.parent().unwrap()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn failed_pointer_commit_leaves_no_temp() {
+        let dir = tempdir().unwrap();
+        let target = dir_in_the_way(dir.path());
+        let staged = stage_blocking(&target, b"meta").unwrap();
+        let mut landed = false;
+        staged
+            .commit_blocking(|| landed = true)
+            .expect_err("디렉터리 위로의 rename은 실패한다");
+        assert!(!landed, "rename이 실패하면 착지 흔적은 없다");
+        assert_eq!(temp_names(target.parent().unwrap()), Vec::<String>::new());
+    }
+
+    fn tree(root: &Path) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).unwrap() {
+                let p = e.unwrap().path();
+                out.push(p.strip_prefix(root).unwrap().to_string_lossy().into_owned());
+                if p.is_dir() {
+                    stack.push(p);
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// `mkdir_p_durable`은 두 벌이다(모듈 doc) — 같은 입력에 같은 트리·같은 오류 종류를 내야 한다.
+    #[tokio::test]
+    async fn mkdir_p_durable_both_chains_agree() {
+        let (a, b) = (tempdir().unwrap(), tempdir().unwrap());
+        mkdir_p_durable(&a.path().join("x/y/z")).await.unwrap();
+        mkdir_p_durable_blocking(&b.path().join("x/y/z")).unwrap();
+        mkdir_p_durable(&a.path().join("x/y/w")).await.unwrap();
+        mkdir_p_durable_blocking(&b.path().join("x/y/w")).unwrap();
+        assert_eq!(tree(a.path()), vec!["x", "x/y", "x/y/w", "x/y/z"]);
+        assert_eq!(tree(a.path()), tree(b.path()));
+
+        std::fs::write(a.path().join("f"), b"").unwrap();
+        std::fs::write(b.path().join("f"), b"").unwrap();
+        let ea = mkdir_p_durable(&a.path().join("f/sub")).await.unwrap_err();
+        let eb = mkdir_p_durable_blocking(&b.path().join("f/sub")).unwrap_err();
+        assert_eq!(ea.kind(), std::io::ErrorKind::NotADirectory);
+        assert_eq!(ea.kind(), eb.kind());
     }
 
     // ── T-R2a ────────────────────────────────────────────────────────────────────────────

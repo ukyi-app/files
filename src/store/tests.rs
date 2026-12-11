@@ -224,3 +224,83 @@ async fn delete_removes_pointer_idempotent() {
     assert!(matches!(s.head("b", "k").await, Err(AppError::NotFound)));
     s.delete("b", "k").await.unwrap(); // 멱등
 }
+
+// ── 읽지 못함 ≠ 없음 ─────────────────────────────────────────────────────────────────────
+// 권한(EACCES)은 root에서 재현되지 않으므로 root에서도 같은 갈래를 타는 입력을 쓴다.
+
+fn bucket_meta() -> crate::meta::BucketMeta {
+    crate::meta::BucketMeta {
+        visibility: crate::meta::Visibility::Public,
+        owner: "o".into(),
+        created_at: crate::clock::now_rfc3339(),
+    }
+}
+
+#[tokio::test]
+async fn unreadable_commit_pointer_is_internal_not_not_found() {
+    let (s, _d) = store();
+    s.put("b", "k", "text/plain", "x", b"data".to_vec())
+        .await
+        .unwrap();
+    let mp = s.meta_for("b", "k").unwrap();
+    std::fs::remove_file(&mp).unwrap();
+    std::fs::create_dir(&mp).unwrap(); // read = EISDIR
+    assert!(matches!(s.head("b", "k").await, Err(AppError::Internal(_))));
+
+    std::fs::remove_dir(&mp).unwrap();
+    std::fs::write(&mp, b"{not json").unwrap(); // 손상은 없음이 아니다
+    assert!(matches!(s.head("b", "k").await, Err(AppError::Internal(_))));
+
+    std::fs::remove_file(&mp).unwrap(); // 대조군: 포인터가 없으면 404
+    assert!(matches!(s.head("b", "k").await, Err(AppError::NotFound)));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unopenable_blob_is_internal_not_not_found() {
+    let (s, _d) = store();
+    let m = s
+        .put("b", "k", "text/plain", "x", b"data".to_vec())
+        .await
+        .unwrap();
+    let blob = s.blob_path(&m.sha256);
+    std::fs::remove_file(&blob).unwrap();
+    // 항목은 있지만 open이 ENXIO다(유닉스 소켓)
+    let _sock = std::os::unix::net::UnixListener::bind(&blob).unwrap();
+    assert!(matches!(s.open("b", "k").await, Err(AppError::Internal(_))));
+}
+
+#[tokio::test]
+async fn unreadable_bucket_meta_fails_the_listing() {
+    let (s, d) = store();
+    s.put_bucket("a", &bucket_meta()).await.unwrap();
+    s.put_bucket("b", &bucket_meta()).await.unwrap();
+    // 대조군: `.bucket.json` 없는 디렉터리와 버킷 이름이 될 수 없는 디렉터리는 조용히 빠진다
+    std::fs::create_dir(d.path().join("plain-dir")).unwrap();
+    std::fs::create_dir(d.path().join("NotABucket")).unwrap();
+    let names: Vec<String> = s.list_buckets().await.unwrap().into_iter().map(|(n, _)| n).collect();
+    assert_eq!(names, vec!["a", "b"]);
+
+    std::fs::write(d.path().join("b").join(".bucket.json"), b"{not json").unwrap();
+    assert!(matches!(s.get_bucket("b").await, Err(AppError::Internal(_))));
+    assert!(
+        matches!(s.list_buckets().await, Err(AppError::Internal(_))),
+        "읽지 못한 버킷을 뺀 부분 목록을 200으로 내면 안 된다"
+    );
+}
+
+#[tokio::test]
+async fn unreadable_data_root_fails_the_listing() {
+    let d = tempfile::tempdir().unwrap();
+    let file_root = d.path().join("root-is-a-file");
+    std::fs::write(&file_root, b"").unwrap(); // read_dir = ENOTDIR
+    assert!(matches!(
+        Store::new(file_root).list_buckets().await,
+        Err(AppError::Internal(_))
+    ));
+    // 루트가 없어진 것도 "버킷 0개"가 아니다(F-10)
+    assert!(matches!(
+        Store::new(d.path().join("missing")).list_buckets().await,
+        Err(AppError::Internal(_))
+    ));
+}
