@@ -83,16 +83,56 @@ const TOTAL_PUTS: usize = PUT_WORKERS * ROUNDS;
 const GC_GRACE: Duration = Duration::from_secs(3600);
 const SETTLE: Duration = Duration::from_secs(30);
 
-/// **반복 증인의 바닥** — put이 in-flight인 동안 완주(시도)한 패스 수.
-/// (실측 20회: green 16~24 · red 33~42 ⇒ 3배 이상의 여유.)
+/// **반복 증인의 바닥** — put이 in-flight인 동안 완주(시도)한 패스 수(전 폭풍 합산).
+/// (한 기계에서 폭풍 1회 실측 20회: green 16~24 · red 33~42 ⇒ 3배 이상의 여유.)
 const MIN_OVERLAPPED_PASSES: usize = 5;
 /// **레이스 증인의 바닥** — reconcile 패스가 in-flight인 동안 관측된 소멸 중 **put이 만든 temp의
-/// 소멸 수의 하한**(= `vanished_during_pass − passes`; 위 §자기공격 참조).
-/// (실측 20회: green ≥283 · red ≥261 ⇒ 26배 이상의 여유.)
+/// 소멸 수의 하한**(= `vanished_during_pass − passes`; 위 §자기공격 참조 · 전 폭풍 합산).
+/// (한 기계에서 폭풍 1회 실측 20회: green ≥283 · red ≥261 ⇒ 26배 이상의 여유.)
 const MIN_PUT_TEMP_VANISHES: usize = 10;
+/// 바닥은 한 기계의 실측에서 정했다 — 다른 기계에서 한 번의 폭풍이 못 채우면 폭풍을 다시 돌려 누적한다.
+/// 이 상한 안에 못 채우면 그 기계에서는 경합이 일어나지 않는 것이고, 그때는 RED다.
+const MAX_RUNS: usize = 3;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stress_concurrent_puts_do_not_abort_the_reconcile_pass() {
+    let (mut overlapped, mut put_temp_vanishes) = (0usize, 0usize);
+    let mut runs = 0usize;
+    while runs < MAX_RUNS
+        && (overlapped < MIN_OVERLAPPED_PASSES || put_temp_vanishes < MIN_PUT_TEMP_VANISHES)
+    {
+        let (o, v) = storm_once(runs).await;
+        overlapped += o;
+        put_temp_vanishes += v;
+        runs += 1;
+    }
+
+    // ── 자기검증 ① 반복 증인 — 루프가 **정말로 돌았다** ────────────────────────────────────
+    // 이것이 없으면 `errs == 0`은 **아무것도 증명하지 않는다**(패스를 한 번도 안 돌렸어도 0이다).
+    assert!(
+        overlapped >= MIN_OVERLAPPED_PASSES,
+        "반복 증인이 공허하다 — 폭풍 {runs}번 동안 put이 in-flight인 동안 완주한 reconcile 패스가 \
+         {overlapped}회뿐이다(요구: ≥{MIN_OVERLAPPED_PASSES}). 루프가 돌지 않았다면 `pass_errs == 0`은 \
+         버그의 부재를 증명하지 않는다."
+    );
+
+    // ── 자기검증 ② 레이스 증인 — **소멸 레이스가 실제로 일어났다** ────────────────────────
+    // `.objects`의 `.tmp-`를 치우는 주체는 rename뿐이고(grace 1h ⇒ temp 회수 무발화), `.objects`에
+    // `.tmp-`를 만드는 주체는 **put(put당 1개)** 과 **reconcile의 gc-pending(완주 패스당 ≤1개)** 둘뿐이다.
+    // ⇒ `vanished_during_pass − passes`가 0보다 크면 **put이 만든 temp가 스냅샷 이후 사라졌고,
+    //    그때 reconcile 패스가 in-flight였다**는 것이 **산술적으로 강제된다**(§자기공격).
+    assert!(
+        put_temp_vanishes >= MIN_PUT_TEMP_VANISHES,
+        "레이스 증인이 공허하다 — 폭풍 {runs}번 동안 put이 만든 temp의 소멸(하한)이 \
+         {put_temp_vanishes}건뿐이다(요구: ≥{MIN_PUT_TEMP_VANISHES}). 소멸이 일어나지 않았다면 이 \
+         테스트는 **버그를 밟지도 않은 것**이고 `pass_errs == 0`은 공허하다. 폭풍별 원문은 \
+         `STRESS WITNESS` 줄(--nocapture)에 있다."
+    );
+}
+
+/// 폭풍 한 번(40 × ROUNDS puts). 반환 = (put과 겹친 패스 수, put이 만든 temp의 소멸 하한).
+/// `PASS ABORTED`와 키 생존은 **이 폭풍 안에서** 단언한다 — 누적하지 않는다.
+async fn storm_once(run: usize) -> (usize, usize) {
     let d = tempfile::tempdir().unwrap();
     let root = d.path().to_path_buf();
     let objects = root.join(".objects");
@@ -257,34 +297,10 @@ async fn stress_concurrent_puts_do_not_abort_the_reconcile_pass() {
 
     // 실행 원문(요약 금지) — `--nocapture`로 보인다.
     eprintln!(
-        "STRESS WITNESS puts={TOTAL_PUTS} passes={passes} overlapped_passes={overlapped} \
+        "STRESS WITNESS run={run} puts={TOTAL_PUTS} passes={passes} overlapped_passes={overlapped} \
          scans={scans} temps_seen={temps_seen} vanished={vanished} \
          vanished_during_pass={vanished_during_pass} put_temp_vanishes={put_temp_vanishes} \
          pass_errs={errs} pass_errs_notfound={errs_notfound} first_err=[{first_err}]"
-    );
-
-    // ── 자기검증 ① 반복 증인 — 루프가 **정말로 돌았다** ────────────────────────────────────
-    // 이것이 없으면 `errs == 0`은 **아무것도 증명하지 않는다**(패스를 한 번도 안 돌렸어도 0이다).
-    assert!(
-        overlapped >= MIN_OVERLAPPED_PASSES,
-        "반복 증인이 공허하다 — put이 in-flight인 동안 완주한 reconcile 패스가 {overlapped}회뿐이다\
-         (요구: ≥{MIN_OVERLAPPED_PASSES}). 총 패스={passes}. 루프가 돌지 않았다면 `pass_errs == 0`은 \
-         버그의 부재를 증명하지 않는다."
-    );
-
-    // ── 자기검증 ② 레이스 증인 — **소멸 레이스가 실제로 일어났다** ────────────────────────
-    // `.objects`의 `.tmp-`를 치우는 주체는 rename뿐이고(grace 1h ⇒ temp 회수 무발화), `.objects`에
-    // `.tmp-`를 만드는 주체는 **put(put당 1개)** 과 **reconcile의 gc-pending(완주 패스당 ≤1개)** 둘뿐이다.
-    // ⇒ `vanished_during_pass − passes`가 0보다 크면 **put이 만든 temp가 스냅샷 이후 사라졌고,
-    //    그때 reconcile 패스가 in-flight였다**는 것이 **산술적으로 강제된다**(§자기공격).
-    assert!(
-        put_temp_vanishes >= MIN_PUT_TEMP_VANISHES,
-        "레이스 증인이 공허하다 — put이 만든 temp의 소멸(하한)이 {put_temp_vanishes}건뿐이다\
-         (요구: ≥{MIN_PUT_TEMP_VANISHES}). 패스 in-flight 중 소멸={vanished_during_pass} · \
-         전체 소멸={vanished} · 패스={passes}(= reconcile 자신의 gc-pending temp 상계) · \
-         관측된 `.tmp-`={temps_seen} · 스캔={scans}. 소멸이 일어나지 않았다면 이 테스트는 \
-         **버그를 밟지도 않은 것**이고 `pass_errs == 0`은 공허하다. \
-         재현율을 높여라(put 수 · 라운드 · 루프 횟수)."
     );
 
     // ── 관측 행동(단일 플립) — 사라진 항목은 **그 항목만** 건너뛰고 패스는 완주해야 한다 ────
@@ -306,4 +322,5 @@ async fn stress_concurrent_puts_do_not_abort_the_reconcile_pass() {
         let (m, b) = s.get_bytes("b", k).await.unwrap();
         assert_eq!(hex_sha(&b), m.sha256, "메타-데이터 desync: {k}");
     }
+    (overlapped, put_temp_vanishes)
 }

@@ -33,9 +33,11 @@
 //! > 패스의 격리 `rename`이 **둘 다 성공할 수 있다**). **예외는 unlink vs unlink 짝**(Phase T)뿐이며
 //! > 거기서는 **정확히 하나만 성공**하므로 반환값을 그대로 써도 된다.
 //!
-//! > ⚠⚠ **심는 순서가 load-bearing이다**(tmpfs·ext4는 **삽입 순서**로 돌려준다) ⇒
-//! > **카나리아 ≺ victim**(E) · **카나리아 ≺ ballast ≺ temp**(T). 그래서 **`MIN_STEPS_*`가 반드시 함께
-//! > 있어야 한다** — 창을 못 밟으면 **RED로 소리친다**(조용한 초록이 불가능하다).
+//! > ⚠⚠ **readdir 순서를 가정하지 않는다.** 신호는 "패스가 **우리가 심은 항목 중 아무것이나** 처음 만졌다"이다
+//! > — E는 비트로트 하나가 격리되면(카나리아든 victim이든), T는 그것 **또는** 만료 temp 하나가 지워지면.
+//! > 어느 항목이 먼저 오든(삽입 순서든 해시 순서든) 신호가 뜨고, 그 뒤 아직 남은 victim을 지운다.
+//! > 남는 의존은 **타이밍**뿐이다(신호와 우리의 unlink 사이에 패스가 남은 victim을 몇 개 먼저 처리하느냐).
+//! > 그래서 **`MIN_STEPS_*`가 반드시 함께 있어야 한다** — 창을 못 밟으면 **RED로 소리친다**.
 //!
 //! ## W13-3. 결정성
 //!
@@ -67,6 +69,21 @@ fn plant_rotten(l: &Layout, seed: &[u8], bytes: &[u8]) -> String {
     let sha = hex_sha(seed);
     std::fs::write(l.blob_path(&sha), bytes).unwrap();
     sha
+}
+
+/// `.corrupt`에 무엇이든 나타나거나 `temps` 중 하나가 사라질 때까지 유계 대기 = **패스가 우리 항목을
+/// 만지기 시작했다**. 어느 쪽이 먼저든 신호가 되므로 readdir 순서에 기대지 않는다.
+async fn spin_until_pass_touches(l: &Layout, temps: &[std::path::PathBuf]) {
+    let deadline = Instant::now() + SPIN_BUDGET;
+    while Instant::now() < deadline {
+        let quarantined = std::fs::read_dir(l.corrupt_dir())
+            .map(|rd| rd.count() > 0)
+            .unwrap_or(false);
+        if quarantined || temps.iter().any(|t| !exists(t)) {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
 }
 
 /// `.corrupt`에 무엇이든 나타날 때까지 유계 대기 = **엔트리 루프가 돌고 있다**.
@@ -113,7 +130,7 @@ async fn phase_e_entry_loop_survives_vanishing_entries() {
     for round in 0..ROUNDS_E {
         let (_d, s, l) = f14_store();
 
-        // ⚠ **심는 순서**: 카나리아 ≺ ballast ≺ victim (삽입 순서 FS에서 카나리아가 먼저 처리된다).
+        // 순서는 가정하지 않는다 — victim도 비트로트라 먼저 처리되면 그것이 랑데부 신호가 된다.
         let mut canaries = Vec::new();
         for i in 0..CANARY {
             canaries.push(plant_rotten(
@@ -244,7 +261,7 @@ async fn phase_t_temp_deletion_counts_only_what_we_deleted() {
     for round in 0..ROUNDS_T {
         let (_d, s, l) = f14_store();
 
-        // ⚠ **심는 순서**: 카나리아 ≺ ballast ≺ temp
+        // 순서는 가정하지 않는다 — 신호는 카나리아 격리 **또는** temp 삭제 중 먼저 오는 것이다.
         let mut canaries = Vec::new();
         for i in 0..CANARY {
             canaries.push(plant_rotten(
@@ -274,7 +291,7 @@ async fn phase_t_temp_deletion_counts_only_what_we_deleted() {
         let pass =
             tokio::spawn(async move { reconcile::run_once(&s2, Duration::ZERO, SETTLE).await });
 
-        spin_until_entry_loop_running(&l).await;
+        spin_until_pass_touches(&l, &temps).await;
 
         // ★ **unlink vs unlink** — 정확히 하나만 성공한다 ⇒ 반환값이 곧 독립 관측치다.
         let mut stepped_t = 0usize;

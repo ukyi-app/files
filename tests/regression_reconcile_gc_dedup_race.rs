@@ -33,6 +33,7 @@
 //!   * 40개 put이 전부 **새로운 내용**이라 dedup 분기가 아니라 write 분기를 탄다(요소 2 위배).
 //!   * `grace = 3600s`이고 tombstone을 심지 않아 GC가 **아무것도** 삭제하지 않는다
 //!     (갓 기록된 blob은 grace가 보호). `gc_deleted`가 0인 패스만 도는 셈이다(요소 1 위배).
+//!
 //! 즉 그 테스트는 "GC가 안 지우는 상황에서 put이 살아남나"를 보고, 이 테스트는
 //! "GC가 **지우는** 상황에서 dedup put이 커밋한 참조가 무시되나"를 본다. 서로 다른 성질이다.
 //!
@@ -47,8 +48,13 @@ mod common;
 use common::hex_sha;
 
 /// 라운드 반복 — 창은 스케줄러 타이밍에 의존하므로 라운드를 늘려 탐지 확률을 올린다.
-/// 수정 후에는 항상 초록이라 비용은 실행 시간뿐. 3라운드로도 전체 10초 예산 안에 든다.
-const ROUNDS: usize = 3;
+/// 최소 `MIN_ROUNDS`를 돌고, 창 증인(`MIN_IN_WINDOW`)을 못 채웠으면 `MAX_ROUNDS`까지 더 돈다
+/// — 느리거나 빠른 기계에서 `PUT_DELAY`가 창을 빗나가도 조용히 초록이 되지 않게 한다.
+const MIN_ROUNDS: usize = 3;
+const MAX_ROUNDS: usize = 20;
+/// **창 증인의 바닥** — 스냅샷 **이후**·희생 방문 **이전**에 착지한 put 수(전 라운드 합산).
+/// 0이면 이 시험은 경합 창을 밟지 않은 것이고 `lost == 0`은 아무것도 증명하지 않는다.
+const MIN_IN_WINDOW: usize = 1;
 
 /// 희생 객체 수. blob 루프는 `read_dir` 순서로 도는데, 희생이 **맨 앞**에 걸리면 put이
 /// 착지하기 전에 지워지고 → put이 blob을 재기록해 자가 치유된다(그 객체는 안 잃는다).
@@ -120,9 +126,9 @@ async fn seed_expired_tombstones(root: &std::path::Path, shas: &[String]) {
     .unwrap();
 }
 
-/// 한 라운드. 반환 = (증상 정의에 정확히 부합하는 유실 객체 수, 커밋 객체 수, reconcile stats).
+/// 한 라운드. 반환 = (증상 정의에 정확히 부합하는 유실 객체 수, 커밋 객체 수, 창 안 착지 수, reconcile stats).
 /// 유실 = 커밋 포인터 존재 ∧ blob 부재 ∧ get_bytes 404 ∧ list 제외.
-async fn run_round() -> (usize, usize, reconcile::ReconcileStats) {
+async fn run_round() -> (usize, usize, usize, reconcile::ReconcileStats) {
     let d = tempfile::tempdir().unwrap();
     let root = d.path().to_path_buf();
     let s = Arc::new(Store::new(root.clone()));
@@ -179,6 +185,15 @@ async fn run_round() -> (usize, usize, reconcile::ReconcileStats) {
     }
     let stats = rec.await.unwrap().unwrap();
 
+    // 창 증인: 패스가 끝난 뒤에도 희생 sha의 tombstone이 원장에 **남아 있다** ⇔ 그 blob은 무덤에서
+    // 착지한 put 때문에 복원됐다(`Settled::Restored`는 tombstone을 유지한다). put이 스냅샷 **전**에
+    // 착지했으면 참조로 지워지고(`pending.remove`), 희생 방문 **뒤**에 착지했으면 회수(`Reaped`)로
+    // 지워진다 ⇒ 남은 수 = 창 안에 착지한 put 수.
+    let raw = tokio::fs::read(root.join(".objects").join(".gc-pending.json"))
+        .await
+        .unwrap();
+    let pending: std::collections::HashMap<String, u64> = serde_json::from_slice(&raw).unwrap();
+
     // 4) 판정: 성공 반환한 put이 커밋한 객체가 서빙 가능한가?
     let listed = s.list("b").await.unwrap();
     let mut lost = 0;
@@ -196,7 +211,11 @@ async fn run_round() -> (usize, usize, reconcile::ReconcileStats) {
             lost += 1;
         }
     }
-    (lost, committed.len(), stats)
+    let in_window = committed
+        .iter()
+        .filter(|m| pending.contains_key(&m.sha256))
+        .count();
+    (lost, committed.len(), in_window, stats)
 }
 
 /// 플립 증인: reconcile 창 안에서 dedup 경로로 커밋된 put은 blob을 잃으면 안 된다.
@@ -206,12 +225,17 @@ async fn dedup_put_during_reconcile_window_must_not_lose_blob() {
     let mut lost_total = 0usize;
     let mut committed_total = 0usize;
     let mut per_round = Vec::new();
+    let mut in_window_total = 0usize;
     let mut last_stats = None;
 
-    for _ in 0..ROUNDS {
-        let (lost, committed, stats) = run_round().await;
+    for round in 0..MAX_ROUNDS {
+        if round >= MIN_ROUNDS && in_window_total >= MIN_IN_WINDOW {
+            break;
+        }
+        let (lost, committed, in_window, stats) = run_round().await;
         lost_total += lost;
         committed_total += committed;
+        in_window_total += in_window;
         per_round.push(lost);
         last_stats = Some(stats);
     }
@@ -221,5 +245,12 @@ async fn dedup_put_during_reconcile_window_must_not_lose_blob() {
         "DATA LOSS: put()이 OK를 반환했는데 reconcile GC가 그 블롭을 삭제 — 커밋 포인터는 남고 \
          블롭 부재 → GET 404 / list 제외 (영구 non-servable). \
          유실 {lost_total}/{committed_total} (라운드별={per_round:?}), stats={last_stats:?}"
+    );
+    assert!(
+        in_window_total >= MIN_IN_WINDOW,
+        "창 증인이 공허하다 — {}라운드 동안 스냅샷과 희생 방문 사이에 착지한 put이 {in_window_total}건\
+         (요구: ≥{MIN_IN_WINDOW}). PUT_DELAY가 이 기계의 패스 길이와 맞지 않는다 — 유실 0은 아무것도 \
+         증명하지 않는다. stats={last_stats:?}",
+        per_round.len()
     );
 }

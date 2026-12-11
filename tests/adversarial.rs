@@ -5,6 +5,7 @@ use axum::http::{header, Request, StatusCode};
 use files::auth::{ApiKey, KeyRegistry};
 use files::capacity::Capacity;
 use files::config::Config;
+use files::error::AppError;
 use files::http::{self, AppState};
 use files::store::{reconcile, Store};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,9 +38,11 @@ async fn concurrent_same_key_put_delete_self_consistent() {
     for h in handles {
         h.await.unwrap();
     }
-    // 최종: 존재하면 메타-데이터 정합, 없으면 NotFound — 절대 desync 없음
-    if let Ok((meta, bytes)) = s.get_bytes("b", "k").await {
-        assert_eq!(hex_sha(&bytes), meta.sha256, "메타-데이터 desync");
+    // 최종: 존재하면 메타-데이터 정합, 없으면 NotFound — 절대 desync 없음. 그 밖의 오류는 결함이다.
+    match s.get_bytes("b", "k").await {
+        Ok((meta, bytes)) => assert_eq!(hex_sha(&bytes), meta.sha256, "메타-데이터 desync"),
+        Err(AppError::NotFound) => {}
+        Err(e) => panic!("있거나(정합) 없거나(NotFound) 둘 중 하나여야 한다: {e:?}"),
     }
 }
 
@@ -58,9 +61,12 @@ async fn concurrent_readers_never_observe_desync_on_same_size_overwrite() {
         let stop = stop.clone();
         readers.push(tokio::spawn(async move {
             while !stop.load(Ordering::Relaxed) {
-                if let Ok((meta, bytes)) = s.get_bytes("b", "k").await {
-                    assert_eq!(hex_sha(&bytes), meta.sha256, "reader가 desync 관측");
-                }
+                // 키는 처음부터 끝까지 있다 — NotFound를 포함한 어떤 오류도 결함이다.
+                let (meta, bytes) = s
+                    .get_bytes("b", "k")
+                    .await
+                    .expect("덮어쓰는 동안에도 키는 읽혀야 한다");
+                assert_eq!(hex_sha(&bytes), meta.sha256, "reader가 desync 관측");
             }
         }));
     }
