@@ -97,7 +97,8 @@ async fn on_disk_layout_golden_tree() {
 
 /// characterization (plan-gate P-2, r2 P-4 반영): 심링크 커밋 포인터의 현행 행동.
 /// 순회는 lstat 의미론의 비-디렉터리 분기(file_type().is_dir())라 심링크가 파일처럼
-/// 통과하고, 내용 read는 링크를 추종한다. dangling 링크는 조용히 제외된다.
+/// 통과하고, 내용 read는 링크를 추종한다. dangling 링크는 목록에서 빠지고, reconcile에서는
+/// 부재가 아니므로(항목은 있다) 그 패스를 멈춘다(B-REFS fail-CLOSED).
 /// 핵심(비-동어반복): `only`의 블롭은 **심링크로만** 참조된다 — reconcile이 심링크를
 /// 무시하는 회귀가 생기면 gc_pending:1로 즉시 적발된다.
 #[cfg(unix)]
@@ -122,7 +123,7 @@ async fn symlinked_commit_pointer_current_behavior() {
         .await
         .unwrap();
     std::os::unix::fs::symlink(&target, root.join("b").join("only.meta.json")).unwrap();
-    // dangling 심링크 — read 실패 → 조용히 제외
+    // dangling 심링크 — 목록에서는 빠진다
     std::os::unix::fs::symlink(root.join("nope"), root.join("b").join("gone.meta.json")).unwrap();
 
     let listed = s.list("b").await.unwrap();
@@ -133,6 +134,13 @@ async fn symlinked_commit_pointer_current_behavior() {
             ("real".to_string(), real_meta),
         ]
     );
+
+    // dangling 포인터가 있는 동안 reconcile은 멈춘다 — 무엇을 참조하는지 모르면 회수하지 않는다
+    let err = reconcile::run_once(&s, Duration::from_secs(3600), Duration::from_secs(30))
+        .await
+        .expect_err("읽지 못한 커밋 포인터는 패스를 멈춘다");
+    assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    std::fs::remove_file(root.join("b").join("gone.meta.json")).unwrap();
 
     // collect_referenced도 심링크를 추종: referenced에 sha_only가 포함돼야(=2) 하며,
     // 심링크 무시 회귀 시 sha_only 미참조 → gc_pending:1로 이 단언이 깨진다

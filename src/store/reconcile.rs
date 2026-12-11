@@ -23,8 +23,9 @@ use entry::{Entry, Seen};
 ///
 /// # ⚠ 이 구조체에 **필드를 추가하지 마라**
 ///
-/// `tests/layout_tree.rs:71,137,198`이 **구조체 전수 `assert_eq!`**로 stats를 핀한다 → 필드를 하나라도
-/// 늘리면 그 3개가 깨진다 = **두 번째 관측 행동 플립**(gated-bugfix 하드룰 10 위반).
+/// `tests/layout_tree.rs`의 `on_disk_layout_golden_tree` · `symlinked_commit_pointer_current_behavior` ·
+/// `put_stream_midflight_temp_observed_and_preserved`가 **구조체 전수 `assert_eq!`**로 stats를 핀한다 → 필드를
+/// 하나라도 늘리면 그 셋이 깨진다 = **두 번째 관측 행동 플립**(gated-bugfix 하드룰 10 위반).
 /// **무덤 복구 수(`recovered`) · 복원 수(`restored`) · 연기 수(`deferred`)는 전부 `tracing` 전용**이며
 /// 여기에 올라오지 않는다. 연기 카운터를 stats/metrics로 내보내고 싶으면 **stats 계약을 여는 별도
 /// 파이프라인**(**F-29**)이다.
@@ -74,7 +75,12 @@ pub async fn run_once(
 /// 전 버킷 커밋 포인터를 워크해 `*.meta.json`이 가리키는 sha 집합 수집.
 /// 순회·이름 규칙(루트 직속 파일 배제·`.objects` 스킵·temp 제외·재귀)은 워커 소유(R-4).
 /// (발견 P2-1: 비재귀 글롭은 중첩 키 blob을 미참조로 오인 — 워커가 재귀로 커버)
-/// 여기 남는 정책: 워커가 낸 포인터의 read/파싱 실패는 조용히 skip(B7).
+///
+/// ⚠ **읽지 못한 포인터는 패스를 멈춘다(fail-CLOSED · B-REFS/F-34).** `refs`는 참조의 **전부**여야
+/// 한다 — 하나라도 빠지면 살아 있는 포인터의 blob이 미참조로 보여 grace 뒤 회수된다(영구 404).
+/// 건너뛰는 것은 **부재가 확인된** 포인터(스냅샷 이후 지워져 `symlink_metadata`도 `NotFound`)뿐이다.
+/// 그 밖의 read 실패(EACCES·EIO·EMFILE·댕글링 심링크)와 파싱 실패는 `Err`로 올라가
+/// `PassGuard::begin`이 패스를 멈춘다 ⇒ 그 패스는 **아무것도 회수하지 않는다**.
 pub(super) async fn collect_referenced(
     layout: &Layout,
     hooks: &Hooks,
@@ -83,14 +89,37 @@ pub(super) async fn collect_referenced(
     let mut walk = layout.pointers_all();
     // 워커의 io::Error는 무가공 전파(B7) — reconcile은 std::io::Result를 반환한다.
     while let Some(entry) = walk.next().await? {
-        if let Ok(raw) = tokio::fs::read(&entry.meta_path).await {
-            if let Ok(meta) = serde_json::from_slice::<ObjectMeta>(&raw) {
-                hooks.during_collect(&meta.sha256).await; // 결정적 배리어
-                refs.insert(meta.sha256);
+        let raw = match tokio::fs::read(&entry.meta_path).await {
+            Ok(raw) => raw,
+            // 목적지 없는 심링크도 read는 `NotFound`다 — 항목 자체가 없을 때만 넘긴다.
+            Err(e) if e.kind() == ErrorKind::NotFound && pointer_is_absent(&entry.meta_path).await => {
+                continue;
             }
-        }
+            Err(e) => return Err(pointer_error(&entry.meta_path, e)),
+        };
+        let meta = serde_json::from_slice::<ObjectMeta>(&raw).map_err(|e| {
+            pointer_error(
+                &entry.meta_path,
+                std::io::Error::new(ErrorKind::InvalidData, e),
+            )
+        })?;
+        hooks.during_collect(&meta.sha256).await; // 결정적 배리어
+        refs.insert(meta.sha256);
     }
     Ok(refs)
+}
+
+/// 포인터 항목 자체가 없다(`symlink_metadata` = `NotFound`). 확인하지 못하면 `false`(= 부재 아님).
+async fn pointer_is_absent(path: &std::path::Path) -> bool {
+    matches!(
+        tokio::fs::symlink_metadata(path).await,
+        Err(e) if e.kind() == ErrorKind::NotFound
+    )
+}
+
+/// kind는 그대로 두고 어느 포인터인지 메시지에 붙인다 — 운영자가 고칠 파일을 찾을 수 있어야 한다.
+fn pointer_error(path: &std::path::Path, e: std::io::Error) -> std::io::Error {
+    std::io::Error::new(e.kind(), format!("commit pointer {}: {e}", path.display()))
 }
 
 /// 잔존 무덤 **보수적** 복구 — `PassGuard::begin`이 collect **이전에** 호출한다.
@@ -139,11 +168,13 @@ async fn recover_graves_from<'v>(
         // prod = `None` ⇒ 즉시 반환(syscall 0 · 상태 0) ⇒ 관측 행동 변화 0.
         hooks.pre_recover_grave(&sha).await;
         let blob = layout.blob_path(&sha);
-        // ⚠ 스냅샷 항목이 **아니다** ⇒ 축자 보존(F-33).
-        let blob_intact = matches!(
-            tokio::fs::read(&blob).await,
-            Ok(b) if hex::encode(Sha256::digest(&b)) == sha
-        );
+        // 정본을 **읽지 못하면**(`NotFound` 외) 썩었는지 알 수 없다 ⇒ 무덤으로 덮지 않고 패스를 멈춘다
+        // (F-33). 무덤은 그대로 남아 다음 패스가 다시 판정한다 — 결말을 모르면 보존한다.
+        let blob_intact = match tokio::fs::read(&blob).await {
+            Ok(b) => hex::encode(Sha256::digest(&b)) == sha,
+            Err(e) if e.kind() == ErrorKind::NotFound => false,
+            Err(e) => return Err(e),
+        };
         if blob_intact {
             let Seen::Present(()) = e.remove().await? else {
                 continue; // 무덤이 사라졌다 — 지울 것이 없다
@@ -642,5 +673,103 @@ mod tests {
             .expect("put은 정상 동작한다");
         let (_, got) = s.get_bytes("b", "k").await.unwrap();
         assert_eq!(got, content);
+    }
+
+    // ── 읽지 못한 것은 "없음"이 아니다 (B-REFS/F-34 · F-33) ──────────────────────────────────
+    // 권한(EACCES)은 root에서 재현되지 않으므로, root에서도 같은 실패 갈래를 타는 입력을 쓴다:
+    // 자기 자신을 가리키는 심링크(read = ELOOP)와 JSON이 아닌 포인터(파싱 실패).
+
+    /// grace를 넘긴 두 번째 패스까지 돌려도 `sha`의 blob이 남아 있고 두 패스가 모두 `Err`인지 본다.
+    async fn assert_two_passes_fail_and_blob_survives(s: &Store, sha: &str) -> std::io::ErrorKind {
+        let grace = Duration::from_secs(100);
+        let t0 = SystemTime::now();
+        let first = run_once_at(s, t0, grace, SETTLE)
+            .await
+            .expect_err("읽지 못한 커밋 포인터가 있으면 패스는 멈춰야 한다");
+        let second = run_once_at(s, t0 + Duration::from_secs(101), grace, SETTLE).await;
+        assert!(second.is_err(), "grace 뒤 패스도 멈춰야 한다: {second:?}");
+        assert!(
+            tokio::fs::try_exists(s.blob_path(sha)).await.unwrap(),
+            "포인터가 가리키는 blob이 회수됐다 — 영구 404(B-REFS)"
+        );
+        first.kind()
+    }
+
+    #[tokio::test]
+    async fn unparseable_commit_pointer_stops_the_pass_and_reaps_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().to_path_buf();
+        let s = Store::new(root.clone());
+        let m = s.put("b", "k", "text/plain", "u", b"b-refs-parse".to_vec()).await.unwrap();
+        atomic::write_atomic(&root.join("b").join("k.meta.json"), b"{not json")
+            .await
+            .unwrap();
+
+        let kind = assert_two_passes_fail_and_blob_survives(&s, &m.sha256).await;
+        assert_eq!(kind, std::io::ErrorKind::InvalidData);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unreadable_commit_pointer_stops_the_pass_and_reaps_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().to_path_buf();
+        let s = Store::new(root.clone());
+        let m = s.put("b", "k", "text/plain", "u", b"b-refs-read".to_vec()).await.unwrap();
+        let pointer = root.join("b").join("k.meta.json");
+        std::fs::remove_file(&pointer).unwrap();
+        std::os::unix::fs::symlink(&pointer, &pointer).unwrap(); // read = ELOOP
+
+        let kind = assert_two_passes_fail_and_blob_survives(&s, &m.sha256).await;
+        assert_ne!(kind, std::io::ErrorKind::NotFound);
+    }
+
+    /// 포인터 항목은 있는데 목적지가 없다(댕글링) — 부재가 아니므로 넘기지 않는다.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dangling_commit_pointer_symlink_stops_the_pass() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().to_path_buf();
+        let s = Store::new(root.clone());
+        let m = s.put("b", "k", "text/plain", "u", b"b-refs-dangling".to_vec()).await.unwrap();
+        let pointer = root.join("b").join("k.meta.json");
+        std::fs::rename(&pointer, root.join("moved.json")).unwrap();
+        std::os::unix::fs::symlink(root.join("nope"), &pointer).unwrap();
+
+        let kind = assert_two_passes_fail_and_blob_survives(&s, &m.sha256).await;
+        assert_eq!(kind, std::io::ErrorKind::NotFound);
+    }
+
+    /// **F-33** — 정본 blob을 읽지 못하면(NotFound 외) 무덤이 정본 자리를 덮지 않는다.
+    /// 정본 자리에 자기 자신을 가리키는 심링크(read = ELOOP)를 두면 rename은 성공할 수 있는 상태다
+    /// ⇒ 읽기 오류를 "썩었다"로 읽는 구현은 무덤을 옮기고 `Ok`를 낸다.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recover_graves_keeps_the_grave_when_the_canonical_blob_is_unreadable() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().to_path_buf();
+        let s = Store::new(root.clone());
+        let good = b"f33-good-copy".to_vec();
+        let sha = hex_sha(&good);
+        atomic::write_atomic(&s.layout().grave_path(&sha), &good)
+            .await
+            .unwrap();
+        let blob = s.blob_path(&sha);
+        std::os::unix::fs::symlink(&blob, &blob).unwrap();
+        write_pointer(&root, "b", "k", &sha, good.len() as u64).await;
+
+        let err = run_once(&s, Duration::from_secs(3600), SETTLE)
+            .await
+            .expect_err("정본을 읽지 못하면 패스는 멈춘다");
+        assert_ne!(err.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(
+            std::fs::read(s.layout().grave_path(&sha)).unwrap(),
+            good,
+            "무덤은 그대로 남는다"
+        );
+        assert!(
+            std::fs::symlink_metadata(&blob).unwrap().file_type().is_symlink(),
+            "정본 자리는 무덤으로 덮이지 않았다"
+        );
     }
 }
